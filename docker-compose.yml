@@ -1,0 +1,17 @@
+services:
+  raftkv:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${RAFTKV_IMAGE:-raftkvstore:local}
+    command: ["-c", "/app/config/server.properties"]
+    ports:
+      - "${RAFTKV_PORT:-6666}:6666"
+    volumes:
+      - raftkv_single_data:/data
+      - ./docker/single/server.properties:/app/config/server.properties:ro
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+volumes:
+  raftkv_single_data:

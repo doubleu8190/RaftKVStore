@@ -1,0 +1,53 @@
+services:
+  raftkv-a:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${RAFTKV_IMAGE:-raftkvstore:local}
+    command: ["-c", "/app/config/server.properties"]
+    hostname: raftkv-a
+    ports:
+      - "${RAFTKV_A_PORT:-6666}:6666"
+      - "${RAFTKV_A_CONNECTOR_PORT:-6665}:6665"
+    volumes:
+      - raftkv_a_data:/data
+      - ./docker/cluster/a.properties:/app/config/server.properties:ro
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  raftkv-b:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${RAFTKV_IMAGE:-raftkvstore:local}
+    command: ["-c", "/app/config/server.properties"]
+    hostname: raftkv-b
+    ports:
+      - "${RAFTKV_B_PORT:-7777}:6666"
+      - "${RAFTKV_B_CONNECTOR_PORT:-7776}:6665"
+    volumes:
+      - raftkv_b_data:/data
+      - ./docker/cluster/b.properties:/app/config/server.properties:ro
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  raftkv-c:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${RAFTKV_IMAGE:-raftkvstore:local}
+    command: ["-c", "/app/config/server.properties"]
+    hostname: raftkv-c
+    ports:
+      - "${RAFTKV_C_PORT:-8888}:6666"
+      - "${RAFTKV_C_CONNECTOR_PORT:-8887}:6665"
+    volumes:
+      - raftkv_c_data:/data
+      - ./docker/cluster/c.properties:/app/config/server.properties:ro
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+volumes:
+  raftkv_a_data:
+  raftkv_b_data:
+  raftkv_c_data:

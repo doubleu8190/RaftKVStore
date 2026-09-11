@@ -373,16 +373,42 @@ java -DENV_NODE_ID=node-A -DENV_PORT=9999 -jar server/target/server-1.0-jar-with
 
 ## Docker 部署
 
-```bash
-# 构建镜像
-cd server
-docker build -t raft-kv-store .
+项目提供两套 Compose 文件：默认的 `docker-compose.yml` 用于单机模式，
+`docker-compose.cluster.yml` 用于 3 节点 Raft 集群。镜像采用多阶段构建，
+运行时使用 Java 21 JRE，数据通过 named volume 持久化。
 
-# 运行单节点容器
-docker run -p 6666:6666 raft-kv-store
+### 单机模式
+
+```bash
+# 构建镜像并启动（客户端端口默认为 localhost:6666）
+docker compose up -d --build
+
+# 查看日志或停止服务
+docker compose logs -f raftkv
+docker compose down
 ```
 
-> **注意**：`server/Dockerfile` 中的基础镜像为 `openjdk:11`，可以按需升级为 `openjdk:21`。
+可通过 `RAFTKV_PORT` 修改宿主机端口，例如 `RAFTKV_PORT=18080 docker compose up -d`。
+容器内端口固定为 6666，数据保存在 `raftkv_single_data` volume 中。
+
+### 集群模式
+
+```bash
+docker compose -f docker-compose.cluster.yml up -d --build
+docker compose -f docker-compose.cluster.yml ps
+docker compose -f docker-compose.cluster.yml logs -f raftkv-a
+docker compose -f docker-compose.cluster.yml down
+```
+
+集群包含 `raftkv-a`、`raftkv-b`、`raftkv-c` 三个节点。节点间使用 Compose
+网络中的服务名（`raftkv-a` 等）和容器端口 6665/6666 通信，宿主机默认映射为
+6665/6666、7776/7777、8887/8888。每个节点使用独立的 named volume
+（`raftkv_a_data`、`raftkv_b_data`、`raftkv_c_data`）。如宿主机端口冲突，可通过
+`RAFTKV_A_PORT`、`RAFTKV_B_PORT`、`RAFTKV_C_PORT` 及对应的
+`*_CONNECTOR_PORT` 环境变量修改映射端口；不要修改节点配置中的容器端口。
+
+集群配置文件位于 `docker/cluster/*.properties`，如需调整节点数量或网络，复制
+并修改该文件后再创建对应的 Compose 服务。
 
 ## 监控和运维
 

@@ -27,9 +27,9 @@ public class LogStorageConfiguration {
         properties.putIfAbsent("byteBufferPoolSize", System.getProperty(ENV_BYTEBUFFER_POOL_SIZE, "10"));
         properties.putIfAbsent("byteBufferSizeLimit", System.getProperty(ENV_BYTEBUFFER_SIZE_LIMIT, String.valueOf(1024 * 1024 * 16)));
         properties.putIfAbsent("synLogFlush", System.getProperty(ENV_SYN_LOG_FLUSH, "false"));
-        properties.putIfAbsent("blockSize", System.getProperty(ENV_BLOCK_SIZE, String.valueOf(1024 * 1024 * 4)));
+        properties.putIfAbsent("blockSize", System.getProperty(ENV_BLOCK_SIZE, String.valueOf(1024 * 4)));
         properties.putIfAbsent("blockFlushInterval", System.getProperty(ENV_BLOCK_FLUSH_INTERVAL, "1000"));
-        properties.putIfAbsent("blockCacheSize", System.getProperty(ENV_BLOCK_CACHE_SIZE, "50"));
+        properties.putIfAbsent("blockCacheSize", System.getProperty(ENV_BLOCK_CACHE_SIZE, "65536"));
         properties.putIfAbsent("logIndexCacheSize", System.getProperty(ENV_LOG_INDEX_CACHE_SIZE, "100"));
         properties.putIfAbsent("basePath", System.getProperty(ENV_BASE_PATH, System.getProperty("user.home")));
     }

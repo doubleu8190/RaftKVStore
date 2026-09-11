@@ -53,7 +53,7 @@ public class Cluster {
 
     private Set<Endpoint> initClusterEndpoints(ServerProperties properties) {
         String clusterInfo = properties.getClusterInfo();
-        if (clusterInfo == null || "".equals(clusterInfo)) {
+        if (clusterInfo == null || clusterInfo.isEmpty()) {
             return Collections.emptySet();
         }
         return Arrays.stream(clusterInfo.split(" ")).map(Endpoint::new).collect(Collectors.toSet());

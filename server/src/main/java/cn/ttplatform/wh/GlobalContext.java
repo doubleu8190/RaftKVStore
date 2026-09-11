@@ -254,7 +254,7 @@ public class GlobalContext {
     public void startElection(int term) {
         logger.debug("startElection in term[{}].", term);
         String selfId = node.getSelfId();
-        node.changeToCandidate(term, cluster.inOldConfig(selfId) ? 1 : 0, cluster.inOldConfig(selfId) ? 1 : 0);
+        node.changeToCandidate(term, cluster.inOldConfig(selfId) ? 1 : 0, cluster.inNewConfig(selfId) ? 1 : 0);
         RequestVoteMessage requestVoteMessage = RequestVoteMessage.builder()
                 .lastLogIndex(dataManager.getIndexOfLastLog())
                 .lastLogTerm(dataManager.getTermOfLastLog())
@@ -399,8 +399,8 @@ public class GlobalContext {
 
     public void applyLogs(List<Log> logs) {
         Optional.ofNullable(logs).orElse(Collections.emptyList()).forEach(logEntry -> {
-            if (node.isLeader() && node.getMode() == RunMode.CLUSTER) {
-                if (logEntry.getType() == Log.OLD_NEW) {
+            if (node.getMode() == RunMode.CLUSTER) {
+                if (logEntry.getType() == Log.OLD_NEW && node.isLeader()) {
                     // At this point, the leader has persisted the Coldnew log to the disk
                     // file, and then needs to send a Cnew log and then enter the NEW phase
                     logger.info("OLD_NEW log had been committed");
@@ -415,7 +415,6 @@ public class GlobalContext {
             applyLog(logEntry);
         });
     }
-
     /**
      * Calculate the new commitIndex based on the current phase of the cluster: 1. If the cluster is in the STABLE phase, only the
      * majority of nodes in oldConfig need to agree to submit the log. 2. If the cluster is in the NEW phase, only the majority of

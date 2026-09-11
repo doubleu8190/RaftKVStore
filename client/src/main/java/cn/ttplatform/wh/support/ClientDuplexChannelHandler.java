@@ -33,10 +33,13 @@ import lombok.extern.slf4j.Slf4j;
 public class ClientDuplexChannelHandler extends ChannelDuplexHandler {
 
     private final Map<String, ResponseFuture<?>> pendingRequests;
+    private final Map<String, Command> pendingCommands;
     private volatile RedirectHandler redirectHandler;
+    private volatile boolean redirecting;
 
     public ClientDuplexChannelHandler() {
         this.pendingRequests = new ConcurrentHashMap<>();
+        this.pendingCommands = new ConcurrentHashMap<>();
     }
 
     public void setRedirectHandler(RedirectHandler redirectHandler) {
@@ -47,11 +50,20 @@ public class ClientDuplexChannelHandler extends ChannelDuplexHandler {
         return pendingRequests;
     }
 
+    public Map<String, Command> getPendingCommands() {
+        return pendingCommands;
+    }
+
     /**
      * Register a pending future so it can be completed when the response arrives.
      */
     public void registerFuture(String commandId, ResponseFuture<?> future) {
         pendingRequests.put(commandId, future);
+    }
+
+    public void registerFuture(String commandId, ResponseFuture<?> future, Command command) {
+        pendingRequests.put(commandId, future);
+        pendingCommands.put(commandId, command);
     }
 
     @Override
@@ -67,7 +79,9 @@ public class ClientDuplexChannelHandler extends ChannelDuplexHandler {
     @SuppressWarnings("unchecked")
     private void handleCommand(Command command) {
         String commandId = command.getId();
+        Command originalCommand = pendingCommands.get(commandId);
         ResponseFuture<?> future = pendingRequests.remove(commandId);
+        pendingCommands.remove(commandId);
 
         if (future == null) {
             log.debug("No pending future for command id: {} (type: {})", commandId, command.getType());
@@ -75,6 +89,14 @@ public class ClientDuplexChannelHandler extends ChannelDuplexHandler {
         }
 
         if (command instanceof RedirectCommand) {
+            // The command was received by a follower. Keep the original
+            // request so the client can resend it after reconnecting.
+            if (future != null) {
+                pendingRequests.put(commandId, future);
+            }
+            if (originalCommand != null) {
+                pendingCommands.put(commandId, originalCommand);
+            }
             handleRedirect((RedirectCommand) command);
             return;
         }
@@ -138,14 +160,8 @@ public class ClientDuplexChannelHandler extends ChannelDuplexHandler {
         log.info("Received redirect to leader: {}, endpointMetaData: {}",
             redirect.getLeader(), redirect.getEndpointMetaData());
 
-        // Fail all pending requests — they need to be re-sent to the new leader
-        for (ResponseFuture<?> f : pendingRequests.values()) {
-            f.completeExceptionally(
-                new ClientException("Redirected to leader: " + redirect.getLeader()));
-        }
-        pendingRequests.clear();
-
         // Trigger reconnection to the leader
+        redirecting = true;
         if (redirectHandler != null) {
             redirectHandler.onRedirect(redirect.getLeader(), redirect.getEndpointMetaData());
         }
@@ -154,11 +170,19 @@ public class ClientDuplexChannelHandler extends ChannelDuplexHandler {
     @Override
     public void channelInactive(ChannelHandlerContext ctx) {
         log.warn("Channel inactive, failing {} pending requests.", pendingRequests.size());
+        if (redirecting) {
+            return;
+        }
         for (ResponseFuture<?> future : pendingRequests.values()) {
             future.completeExceptionally(
                 new ClientException("Connection lost"));
         }
         pendingRequests.clear();
+        pendingCommands.clear();
+    }
+
+    public void finishRedirect() {
+        redirecting = false;
     }
 
     @Override

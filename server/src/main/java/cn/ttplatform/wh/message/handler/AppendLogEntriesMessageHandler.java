@@ -35,7 +35,6 @@ public class AppendLogEntriesMessageHandler extends AbstractDistributableHandler
         AppendLogEntriesMessage message = (AppendLogEntriesMessage) distributable;
         try {
             context.sendMessage(process(message), message.getSourceId());
-            context.enterStablePhase();
         } catch (IncorrectLogIndexNumberException e) {
             log.warn(e.getMessage());
         }

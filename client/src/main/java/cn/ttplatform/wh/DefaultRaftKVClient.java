@@ -5,6 +5,7 @@ import cn.ttplatform.wh.cmd.GetClusterInfoCommand;
 import cn.ttplatform.wh.cmd.GetCommand;
 import cn.ttplatform.wh.cmd.KeyValuePair;
 import cn.ttplatform.wh.cmd.SetCommand;
+import cn.ttplatform.wh.cmd.Command;
 import cn.ttplatform.wh.config.ClientProperties;
 import cn.ttplatform.wh.support.ClientChannelInitializer;
 import cn.ttplatform.wh.support.ClientDuplexChannelHandler;
@@ -17,6 +18,7 @@ import io.netty.channel.EventLoopGroup;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.nio.NioSocketChannel;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -33,7 +35,8 @@ import lombok.extern.slf4j.Slf4j;
  * @date 2021/5/26 21:25
  */
 @Slf4j
-public class DefaultRaftKVClient implements RaftKVClient, ClientDuplexChannelHandler.RedirectHandler {
+public class DefaultRaftKVClient implements RaftKVClient, BlockingRaftKVClient,
+    AsyncRaftKVClient, ClientDuplexChannelHandler.RedirectHandler {
 
     private static final long DEFAULT_TIMEOUT_MS = 5000L;
     private static final int DEFAULT_CONNECT_TIMEOUT_MS = 5000;
@@ -62,7 +65,23 @@ public class DefaultRaftKVClient implements RaftKVClient, ClientDuplexChannelHan
 
     @Override
     public void connect() {
-        connect(properties.getHost(), properties.getPort());
+        List<ClientEndpoint> seeds = properties.getSeedEndpoints();
+        if (seeds.isEmpty()) {
+            connect(properties.getHost(), properties.getPort());
+            return;
+        }
+
+        ClientException lastFailure = null;
+        for (ClientEndpoint seed : seeds) {
+            try {
+                connect(seed.host(), seed.port());
+                return;
+            } catch (ClientException e) {
+                lastFailure = e;
+                log.warn("Failed to connect to seed {}: {}", seed, e.getMessage());
+            }
+        }
+        throw new ClientException("Failed to connect to any configured endpoint", lastFailure);
     }
 
     @Override
@@ -145,6 +164,7 @@ public class DefaultRaftKVClient implements RaftKVClient, ClientDuplexChannelHan
             future.completeExceptionally(new ClientException("Client closed"));
         }
         channelHandler.getPendingRequests().clear();
+        channelHandler.getPendingCommands().clear();
 
         log.info("RaftKVClient closed.");
     }
@@ -186,8 +206,12 @@ public class DefaultRaftKVClient implements RaftKVClient, ClientDuplexChannelHan
                     Thread reconnectThread = new Thread(() -> {
                         try {
                             connect(host, port);
+                            resendPendingCommands();
                         } catch (Exception e) {
                             log.error("Failed to reconnect to leader: {}", e.getMessage());
+                            failPendingRequests(e);
+                        } finally {
+                            channelHandler.finishRedirect();
                         }
                     }, "raft-client-reconnect");
                     reconnectThread.setDaemon(true);
@@ -220,6 +244,12 @@ public class DefaultRaftKVClient implements RaftKVClient, ClientDuplexChannelHan
         return set(key, value, unit.toMillis(timeout)).getSync(timeout, unit);
     }
 
+    /** Blocking SDK spelling; retained separately from the legacy setSync API. */
+    @Override
+    public boolean set(String key, String value, long timeout, TimeUnit unit) {
+        return setSync(key, value, timeout, unit);
+    }
+
     // ---- Get operations ----
 
     @Override
@@ -240,6 +270,12 @@ public class DefaultRaftKVClient implements RaftKVClient, ClientDuplexChannelHan
         return get(key, unit.toMillis(timeout)).getSync(timeout, unit);
     }
 
+    /** Blocking SDK spelling; retained separately from the legacy getSync API. */
+    @Override
+    public String get(String key, long timeout, TimeUnit unit) {
+        return getSync(key, timeout, unit);
+    }
+
     // ---- Cluster info ----
 
     @Override
@@ -257,6 +293,12 @@ public class DefaultRaftKVClient implements RaftKVClient, ClientDuplexChannelHan
     @Override
     public ClusterInfo getClusterInfoSync(long timeout, TimeUnit unit) {
         return getClusterInfo(unit.toMillis(timeout)).getSync(timeout, unit);
+    }
+
+    /** Blocking SDK spelling; retained separately from the legacy API. */
+    @Override
+    public ClusterInfo getClusterInfo(long timeout, TimeUnit unit) {
+        return getClusterInfoSync(timeout, unit);
     }
 
     // ---- Cluster membership ----
@@ -288,6 +330,13 @@ public class DefaultRaftKVClient implements RaftKVClient, ClientDuplexChannelHan
             .getSync(timeout, unit);
     }
 
+    /** Blocking SDK spelling; retained separately from the legacy API. */
+    @Override
+    public boolean addNode(String nodeId, String host, int port, int connectorPort,
+                           long timeout, TimeUnit unit) {
+        return addNodeSync(nodeId, host, port, connectorPort, timeout, unit);
+    }
+
     @Override
     public ResponseFuture<Boolean> removeNode(String nodeId) {
         return removeNode(nodeId, DEFAULT_TIMEOUT_MS);
@@ -311,6 +360,12 @@ public class DefaultRaftKVClient implements RaftKVClient, ClientDuplexChannelHan
         return removeNode(nodeId, unit.toMillis(timeout)).getSync(timeout, unit);
     }
 
+    /** Blocking SDK spelling; retained separately from the legacy API. */
+    @Override
+    public boolean removeNode(String nodeId, long timeout, TimeUnit unit) {
+        return removeNodeSync(nodeId, timeout, unit);
+    }
+
     // ---- Internal helpers ----
 
     @SuppressWarnings("unchecked")
@@ -328,17 +383,50 @@ public class DefaultRaftKVClient implements RaftKVClient, ClientDuplexChannelHan
 
         String commandId = command.getId();
         ResponseFuture<T> future = ResponseFuture.create(commandId, timeoutMs);
-        channelHandler.registerFuture(commandId, future);
+        channelHandler.registerFuture(commandId, future, command);
+        future.whenComplete((result, error) -> {
+            channelHandler.getPendingRequests().remove(commandId, future);
+            channelHandler.getPendingCommands().remove(commandId, command);
+        });
 
         channel.writeAndFlush(command).addListener((ChannelFuture f) -> {
             if (!f.isSuccess()) {
                 channelHandler.getPendingRequests().remove(commandId);
+                channelHandler.getPendingCommands().remove(commandId);
                 future.completeExceptionally(
                     new ClientException("Failed to send command", f.cause()));
             }
         });
 
         return future;
+    }
+
+    private void resendPendingCommands() {
+        Channel channel = channelRef.get();
+        if (channel == null || !channel.isActive()) {
+            throw new ClientException("Leader connection is not active");
+        }
+        for (Command command : channelHandler.getPendingCommands().values()) {
+            channel.writeAndFlush(command).addListener((ChannelFuture future) -> {
+                if (!future.isSuccess()) {
+                    String commandId = command.getId();
+                    ResponseFuture<?> response = channelHandler.getPendingRequests().remove(commandId);
+                    channelHandler.getPendingCommands().remove(commandId);
+                    if (response != null) {
+                        response.completeExceptionally(
+                            new ClientException("Failed to resend command", future.cause()));
+                    }
+                }
+            });
+        }
+    }
+
+    private void failPendingRequests(Exception cause) {
+        for (ResponseFuture<?> future : channelHandler.getPendingRequests().values()) {
+            future.completeExceptionally(new ClientException("Failed to reconnect to leader", cause));
+        }
+        channelHandler.getPendingRequests().clear();
+        channelHandler.getPendingCommands().clear();
     }
 
     private static String newId() {
