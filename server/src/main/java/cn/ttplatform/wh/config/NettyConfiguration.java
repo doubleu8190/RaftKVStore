@@ -35,7 +35,7 @@ public class NettyConfiguration {
         properties.putIfAbsent("allIdleTimeout", System.getProperty(ENV_ALL_IDLE_TIMEOUT, "30"));
         properties.putIfAbsent("backlog", System.getProperty(ENV_BACKLOG, "1024"));
         properties.putIfAbsent("tcpNoDelay", System.getProperty(ENV_TCP_NO_DELAY, "false"));
-        properties.putIfAbsent("lazyFlushInterval", System.getProperty(ENV_LAZY_FLUSH_INTERVAL, "100"));
+        properties.putIfAbsent("lazyFlushInterval", System.getProperty(ENV_LAZY_FLUSH_INTERVAL, "50"));
         properties.putIfAbsent("lazyFlushThreshold", System.getProperty(ENV_LAZY_FLUSH_THRESHOLD, String.valueOf((double) 1 / 1000)));
     }
 

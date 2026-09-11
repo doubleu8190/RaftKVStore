@@ -73,11 +73,6 @@ public class ServerProperties {
     private long logReplicationInterval;
 
     /**
-     * replicationHeartBeat should less than {@code logReplicationInterval} milliseconds6
-     */
-    private long retryTimeout;
-
-    /**
      * After receiving a SET command, the leader waits up to this many milliseconds
      * before triggering a log replication, allowing multiple SETs to coalesce into
      * a single batch replication.
@@ -201,7 +196,6 @@ public class ServerProperties {
         logReplicationDelay = Long.parseLong(properties.getProperty("logReplicationDelay"));
         logReplicationInterval = Long.parseLong(properties.getProperty("logReplicationInterval"));
         logReplicationCoalesceInterval = Long.parseLong(properties.getProperty("logReplicationCoalesceInterval"));
-        retryTimeout = Long.parseLong(properties.getProperty("retryTimeout"));
         base = new File(properties.getProperty("basePath"));
         snapshotGenerateThreshold = Integer.parseInt(properties.getProperty("snapshotGenerateThreshold"));
         maxTransferLogs = Integer.parseInt(properties.getProperty("maxTransferLogs"));

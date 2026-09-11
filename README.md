@@ -230,7 +230,6 @@ java -jar server/target/server-1.0-jar-with-dependencies.jar \
 |--------|------|--------|------|
 | `logReplicationDelay` | long | `1000` | 日志复制延迟（毫秒） |
 | `logReplicationInterval` | long | `1000` | 日志复制间隔（毫秒） |
-| `retryTimeout` | long | `900` | 重试超时（毫秒） |
 | `maxTransferLogs` | int | `10000` | 单次最大传输日志条数 |
 | `maxTransferSize` | int | `10240` | 单次最大传输字节数 |
 
