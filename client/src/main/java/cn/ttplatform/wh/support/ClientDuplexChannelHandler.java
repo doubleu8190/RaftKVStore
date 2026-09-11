@@ -91,9 +91,7 @@ public class ClientDuplexChannelHandler extends ChannelDuplexHandler {
         if (command instanceof RedirectCommand) {
             // The command was received by a follower. Keep the original
             // request so the client can resend it after reconnecting.
-            if (future != null) {
-                pendingRequests.put(commandId, future);
-            }
+            pendingRequests.put(commandId, future);
             if (originalCommand != null) {
                 pendingCommands.put(commandId, originalCommand);
             }
@@ -169,20 +167,40 @@ public class ClientDuplexChannelHandler extends ChannelDuplexHandler {
 
     @Override
     public void channelInactive(ChannelHandlerContext ctx) {
-        log.warn("Channel inactive, failing {} pending requests.", pendingRequests.size());
+        log.warn("Channel inactive, failing {} pending requests. redirecting={}",
+                pendingRequests.size(), redirecting);
         if (redirecting) {
+            // During redirect, pending requests are preserved for resending
+            // on the new connection. Only remove requests whose futures have
+            // already timed out or been cancelled.
+            pendingRequests.entrySet().removeIf(entry -> {
+                ResponseFuture<?> future = entry.getValue();
+                if (future.isDone()) {
+                    pendingCommands.remove(entry.getKey());
+                    return true;
+                }
+                return false;
+            });
             return;
         }
-        for (ResponseFuture<?> future : pendingRequests.values()) {
-            future.completeExceptionally(
-                new ClientException("Connection lost"));
-        }
-        pendingRequests.clear();
-        pendingCommands.clear();
+        failAllPending(new ClientException("Connection lost"));
     }
 
     public void finishRedirect() {
         redirecting = false;
+    }
+
+    /**
+     * Fail all pending requests with the given cause. Called when the new
+     * leader connection cannot be established, so there is no hope of
+     * resending pending commands.
+     */
+    public void failAllPending(Exception cause) {
+        for (ResponseFuture<?> future : pendingRequests.values()) {
+            future.completeExceptionally(cause);
+        }
+        pendingRequests.clear();
+        pendingCommands.clear();
     }
 
     @Override

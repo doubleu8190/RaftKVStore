@@ -422,11 +422,7 @@ public class DefaultRaftKVClient implements RaftKVClient, BlockingRaftKVClient,
     }
 
     private void failPendingRequests(Exception cause) {
-        for (ResponseFuture<?> future : channelHandler.getPendingRequests().values()) {
-            future.completeExceptionally(new ClientException("Failed to reconnect to leader", cause));
-        }
-        channelHandler.getPendingRequests().clear();
-        channelHandler.getPendingCommands().clear();
+        channelHandler.failAllPending(new ClientException("Failed to reconnect to leader", cause));
     }
 
     private static String newId() {

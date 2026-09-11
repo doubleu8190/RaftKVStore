@@ -78,6 +78,13 @@ public class ServerProperties {
     private long retryTimeout;
 
     /**
+     * After receiving a SET command, the leader waits up to this many milliseconds
+     * before triggering a log replication, allowing multiple SETs to coalesce into
+     * a single batch replication.
+     */
+    private long logReplicationCoalesceInterval;
+
+    /**
      * all the data will be stored in {@code basePath}
      */
     private File base;
@@ -135,6 +142,12 @@ public class ServerProperties {
 
     private double lazyFlushThreshold;
 
+    /**
+     * Maximum number of pending SET commands before the leader starts rejecting
+     * new SET requests to apply backpressure.
+     */
+    private int maxPendingSetCommands;
+
     public ServerProperties() {
         Properties properties = new Properties();
         configure(properties);
@@ -187,6 +200,7 @@ public class ServerProperties {
         maxElectionTimeout = Integer.parseInt(properties.getProperty("maxElectionTimeout"));
         logReplicationDelay = Long.parseLong(properties.getProperty("logReplicationDelay"));
         logReplicationInterval = Long.parseLong(properties.getProperty("logReplicationInterval"));
+        logReplicationCoalesceInterval = Long.parseLong(properties.getProperty("logReplicationCoalesceInterval"));
         retryTimeout = Long.parseLong(properties.getProperty("retryTimeout"));
         base = new File(properties.getProperty("basePath"));
         snapshotGenerateThreshold = Integer.parseInt(properties.getProperty("snapshotGenerateThreshold"));
@@ -206,6 +220,7 @@ public class ServerProperties {
         logIndexCacheSize = Integer.parseInt(properties.getProperty("logIndexCacheSize"));
         lazyFlushInterval = Long.parseLong(properties.getProperty("lazyFlushInterval"));
         lazyFlushThreshold = Double.parseDouble(properties.getProperty("lazyFlushThreshold"));
+        maxPendingSetCommands = Integer.parseInt(properties.getProperty("maxPendingSetCommands"));
     }
 
 }

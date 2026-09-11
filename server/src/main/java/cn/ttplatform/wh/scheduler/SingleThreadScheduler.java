@@ -39,6 +39,11 @@ public class SingleThreadScheduler implements Scheduler {
         return scheduler.scheduleWithFixedDelay(createTask(task), delay, interval, TimeUnit.MILLISECONDS);
     }
 
+    @Override
+    public ScheduledFuture<?> scheduleOnce(Runnable task, long delay) {
+        return scheduler.schedule(createTask(task), delay, TimeUnit.MILLISECONDS);
+    }
+
     public Runnable createTask(Runnable task) {
         return () -> executor.execute(task);
     }

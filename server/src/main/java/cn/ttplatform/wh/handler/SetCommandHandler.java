@@ -1,5 +1,6 @@
 package cn.ttplatform.wh.handler;
 
+import cn.ttplatform.wh.cmd.RequestFailedCommand;
 import cn.ttplatform.wh.cmd.SetCommand;
 import cn.ttplatform.wh.constant.DistributableType;
 import cn.ttplatform.wh.GlobalContext;
@@ -23,7 +24,7 @@ public class SetCommandHandler extends AbstractDistributableHandler {
         int currentTerm = context.getNode().getTerm();
         int index = context.pendingLog(Log.SET, context.getKvEntrySerializer().serialize(setCommand.getKeyValuePair()));
         context.addPendingCommand(index, setCommand);
-        if (context.canAdvanceCommitIndex(index,currentTerm)) {
+        if (context.canAdvanceCommitIndex(index, currentTerm)) {
             context.getDataManager().advanceCommitIndex(index);
             context.advanceLastApplied(index);
         }
@@ -33,7 +34,16 @@ public class SetCommandHandler extends AbstractDistributableHandler {
     public void doHandleInClusterMode(Distributable distributable) {
         SetCommand setCommand = (SetCommand) distributable;
         int index = context.pendingLog(Log.SET, context.getKvEntrySerializer().serialize(setCommand.getKeyValuePair()));
-        context.addPendingCommand(index, setCommand);
+        if (!context.tryAddPendingCommand(index, setCommand)) {
+            context.getChannelPool().reply(setCommand.getId(),
+                    RequestFailedCommand.builder().id(setCommand.getId())
+                            .failedMessage("Server is overloaded, please retry later.").build());
+            return;
+        }
+        // Schedule a coalesced log replication so that multiple SET commands
+        // arriving within the coalescing window are batched into a single
+        // replication round. The timer is a no-op if one is already active.
+        context.scheduleLogReplicationCoalescing();
     }
 
     @Override

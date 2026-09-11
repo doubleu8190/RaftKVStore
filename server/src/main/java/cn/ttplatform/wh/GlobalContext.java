@@ -129,6 +129,8 @@ public class GlobalContext {
     private Cluster cluster;
     private Connector connector;
     private ClusterChangeCommand clusterChangeCommand;
+    private volatile boolean logReplicationScheduled;
+    private ScheduledFuture<?> logReplicationScheduledFuture;
     private boolean clusterEnabled;
 
     public GlobalContext(Node node) {
@@ -269,6 +271,49 @@ public class GlobalContext {
         }
         doLogReplication();
         return null;
+    }
+
+    /**
+     * Schedule a one-shot log replication after a short coalescing window.
+     * Multiple SET commands arriving within the coalescing interval will be
+     * batched into a single replication round, reducing network overhead.
+     * <p>
+     * Only one coalescing timer is active at a time. If a timer is already
+     * scheduled, this call is a no-op — the pending logs will be picked up
+     * when it fires.
+     */
+    public void scheduleLogReplicationCoalescing() {
+        if (logReplicationScheduled) {
+            return;
+        }
+        synchronized (this) {
+            if (logReplicationScheduled) {
+                return;
+            }
+            logReplicationScheduled = true;
+            logReplicationScheduledFuture = scheduler.scheduleOnce(() -> {
+                logReplicationScheduled = false;
+                if (node.isLeader()) {
+                    doLogReplication();
+                }
+            }, properties.getLogReplicationCoalesceInterval());
+        }
+    }
+
+    /**
+     * Try to register a pending SET command, applying backpressure when the
+     * pending command map exceeds the configured limit.
+     *
+     * @return false if the command was rejected due to backpressure
+     */
+    public boolean tryAddPendingCommand(int index, SetCommand cmd) {
+        if (pendingSetCommandMap.size() >= properties.getMaxPendingSetCommands()) {
+            logger.warn("pendingSetCommandMap size {} exceeds limit {}, rejecting SET command[{}]",
+                    pendingSetCommandMap.size(), properties.getMaxPendingSetCommands(), cmd.getId());
+            return false;
+        }
+        pendingSetCommandMap.put(index, cmd);
+        return true;
     }
 
     private void doLogReplication() {

@@ -25,6 +25,15 @@ public interface Scheduler {
     ScheduledFuture<?> scheduleLogReplicationTask(Runnable task);
 
     /**
+     * Schedule a one-shot task to execute after the given delay.
+     *
+     * @param task  the task to run
+     * @param delay delay in milliseconds
+     * @return ScheduledFuture
+     */
+    ScheduledFuture<?> scheduleOnce(Runnable task, long delay);
+
+    /**
      * Close the thread pool immediately
      */
     void close();

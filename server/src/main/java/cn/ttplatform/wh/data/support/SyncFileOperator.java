@@ -2,7 +2,6 @@ package cn.ttplatform.wh.data.support;
 
 import cn.ttplatform.wh.exception.OperateFileException;
 import cn.ttplatform.wh.support.Pool;
-import com.sun.nio.file.ExtendedOpenOption;
 import lombok.extern.slf4j.Slf4j;
 
 import java.io.File;
@@ -25,8 +24,8 @@ public class SyncFileOperator {
     public SyncFileOperator(File file, Pool<ByteBuffer> bufferPool) {
         try {
             this.bufferPool = bufferPool;
-            // Requires that every update to the file's content be written synchronously to the underlying storage device.
-            this.fileChannel = FileChannel.open(file.toPath(), READ, WRITE, CREATE);
+            // DSYNC ensures every write is synchronously persisted to the underlying storage device.
+            this.fileChannel = FileChannel.open(file.toPath(), READ, WRITE, CREATE, DSYNC);
         } catch (IOException e) {
             throw new OperateFileException("failed to open file channel.", e);
         }
