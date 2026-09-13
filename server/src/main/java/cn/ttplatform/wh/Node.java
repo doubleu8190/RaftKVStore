@@ -86,6 +86,7 @@ public class Node {
                 .voteTo(nodeState.getVoteTo())
                 .preVoteCounts(1)
                 .build();
+        context.recoverCommittedLogs();
         this.server.listen();
         log.info("mode is cluster");
     }
@@ -238,6 +239,7 @@ public class Node {
          */
         public void setCurrentTerm(int term) {
             mappedByteBuffer.putInt(TERM_POSITION, term);
+            mappedByteBuffer.force();
             this.term = term;
         }
 
@@ -265,6 +267,7 @@ public class Node {
                 spaceSize = VOTE_TO_POSITION;
                 mappedByteBuffer.putInt(SIZE_POSITION, spaceSize);
                 this.voteTo = null;
+                mappedByteBuffer.force();
                 return;
             }
             byte[] voteToBytes = voteTo.getBytes(StandardCharsets.UTF_8);
@@ -275,6 +278,7 @@ public class Node {
             mappedByteBuffer.put(voteToBytes);
             int newSpaceSize = Math.max(spaceSize, VOTE_TO_POSITION + voteToBytes.length);
             updateSpaceSize(newSpaceSize - spaceSize);
+            mappedByteBuffer.force();
             this.voteTo = voteTo;
         }
 

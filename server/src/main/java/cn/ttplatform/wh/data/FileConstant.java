@@ -41,7 +41,7 @@ public class FileConstant {
     public static final int NODE_STATE_SPACE_SIZE = 128;
 
     public static final long LOG_FILE_HEADER_SPACE_POSITION = NODE_STATE_SPACE_POSITION + NODE_STATE_SPACE_SIZE;
-    public static final int LOG_FILE_HEADER_SPACE_SIZE = 8;
+    public static final int LOG_FILE_HEADER_SPACE_SIZE = 16;
 
     public static final long GENERATING_LOG_FILE_HEADER_SPACE_POSITION = LOG_FILE_HEADER_SPACE_POSITION + LOG_FILE_HEADER_SPACE_SIZE;
     public static final int GENERATING_LOG_FILE_HEADER_SPACE_SIZE = LOG_FILE_HEADER_SPACE_SIZE;
@@ -99,7 +99,8 @@ public class FileConstant {
     }
 
     public static LogFileMetadataRegion getGeneratingLogFileMetadataRegion(File file) {
-        LogFileMetadataRegion region = new LogFileMetadataRegion(file, GENERATING_LOG_FILE_HEADER_SPACE_SIZE, GENERATING_LOG_FILE_HEADER_SPACE_SIZE);
+        LogFileMetadataRegion region = new LogFileMetadataRegion(file, GENERATING_LOG_FILE_HEADER_SPACE_POSITION,
+                GENERATING_LOG_FILE_HEADER_SPACE_SIZE);
         region.clear();
         return region;
     }
@@ -109,7 +110,8 @@ public class FileConstant {
     }
 
     public static LogIndexFileMetadataRegion getGeneratingLogIndexFileMetadataRegion(File file) {
-        LogIndexFileMetadataRegion region = new LogIndexFileMetadataRegion(file, GENERATING_LOG_INDEX_FILE_HEADER_SPACE_POSITION, GENERATING_LOG_FILE_HEADER_SPACE_SIZE);
+        LogIndexFileMetadataRegion region = new LogIndexFileMetadataRegion(file, GENERATING_LOG_INDEX_FILE_HEADER_SPACE_POSITION,
+                GENERATING_LOG_INDEX_FILE_HEADER_SPACE_SIZE);
         region.clear();
         return region;
     }

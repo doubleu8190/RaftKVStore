@@ -1,6 +1,7 @@
 package cn.ttplatform.wh.data.index;
 
 import cn.ttplatform.wh.data.support.MetadataRegion;
+import lombok.Getter;
 
 import java.io.File;
 
@@ -11,10 +12,11 @@ import static cn.ttplatform.wh.data.FileConstant.LOG_INDEX_FILE_HEADER_SPACE_SIZ
  * @author Wang Hao
  * @date 2021/7/1 14:20
  */
-public class LogIndexFileMetadataRegion{
+public class LogIndexFileMetadataRegion {
 
     private static final int RELATIVE_LOG_INDEX_FILE_SIZE_FIELD_POSITION = 0;
     private final MetadataRegion region;
+    @Getter
     private long fileSize;
 
     public LogIndexFileMetadataRegion(File file) {
@@ -35,10 +37,6 @@ public class LogIndexFileMetadataRegion{
             region.writeLong(RELATIVE_LOG_INDEX_FILE_SIZE_FIELD_POSITION, size);
             fileSize = size;
         }
-    }
-
-    public long getFileSize() {
-        return fileSize;
     }
 
     public void force() {

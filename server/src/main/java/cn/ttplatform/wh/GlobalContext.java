@@ -300,20 +300,8 @@ public class GlobalContext {
         }
     }
 
-    /**
-     * Try to register a pending SET command, applying backpressure when the
-     * pending command map exceeds the configured limit.
-     *
-     * @return false if the command was rejected due to backpressure
-     */
-    public boolean tryAddPendingCommand(int index, SetCommand cmd) {
-        if (pendingSetCommandMap.size() >= properties.getMaxPendingSetCommands()) {
-            logger.warn("pendingSetCommandMap size {} exceeds limit {}, rejecting SET command[{}]",
-                    pendingSetCommandMap.size(), properties.getMaxPendingSetCommands(), cmd.getId());
-            return false;
-        }
-        pendingSetCommandMap.put(index, cmd);
-        return true;
+    public boolean canAcceptPendingCommand() {
+        return pendingSetCommandMap.size() < properties.getMaxPendingSetCommands();
     }
 
     private void doLogReplication() {
@@ -367,18 +355,6 @@ public class GlobalContext {
         }
     }
 
-    public Object getProperty(String fieldName) {
-        Field field;
-        try {
-            field = properties.getClass().getDeclaredField(fieldName);
-            field.setAccessible(true);
-            return field.get(properties);
-        } catch (NoSuchFieldException | IllegalAccessException e) {
-            logger.error("fail to get property[filed={}], error detail is {}.", fieldName, e.getStackTrace());
-            return null;
-        }
-    }
-
     public void advanceLastApplied(int newCommitIndex) {
         int applied = stateMachine.getApplied();
         int lastIncludeIndex = dataManager.getLastIncludeIndex();
@@ -402,6 +378,14 @@ public class GlobalContext {
                 // Perhaps the threshold for log snapshot generation should be appropriately increased
                 logger.debug("There is currently an executing task, reject this operation.");
             }
+        }
+    }
+
+    /** Replay the durable committed prefix after a process restart. */
+    public void recoverCommittedLogs() {
+        int commitIndex = dataManager.getCommitIndex();
+        if (commitIndex > stateMachine.getApplied()) {
+            advanceLastApplied(commitIndex);
         }
     }
 
@@ -450,10 +434,17 @@ public class GlobalContext {
                     // file, and then needs to send a Cnew log and then enter the NEW phase
                     logger.info("OLD_NEW log had been committed");
                     enterNewPhase();
+                } else if (logEntry.getType() == Log.OLD_NEW) {
+                    // Followers must install the joint configuration only when
+                    // the configuration entry is committed, not when received.
+                    applyOldNewConfig(logEntry.getCommand());
                 } else if (logEntry.getType() == Log.NEW) {
                     // At this point, Cnew Log had been committed, then enter STABLE phase, if the node
                     // is not exist in new config, the then node will go offline.
                     logger.info("NEW log had been committed");
+                    if (!node.isLeader()) {
+                        applyNewConfig(logEntry.getCommand());
+                    }
                     enterStablePhase();
                 }
             }

@@ -77,7 +77,7 @@ public class AppendLogEntriesMessageHandler extends AbstractDistributableHandler
             int newCommitIndex = Math.min(indexOfLastNewEntry, message.getLeaderCommitIndex());
             if (context.canAdvanceCommitIndex(newCommitIndex, term)){
                 context.getDataManager().advanceCommitIndex(newCommitIndex);
-                context.advanceLastApplied(message.getLeaderCommitIndex());
+                context.advanceLastApplied(newCommitIndex);
             }
             return new AppendLogEntriesResultMessage(term, message.getLastIndex(), true);
         }

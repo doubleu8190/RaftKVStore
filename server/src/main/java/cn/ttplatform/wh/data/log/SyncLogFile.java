@@ -46,6 +46,7 @@ public class SyncLogFile implements LogOperation {
             }
             fileOperator.append(offset, byteBuffer, length);
             logFileMetadataRegion.recordFileSize(offset + length);
+            logFileMetadataRegion.recordLastIndex(log.getIndex());
         } finally {
             byteBufferPool.recycle(byteBuffer);
         }
@@ -82,6 +83,7 @@ public class SyncLogFile implements LogOperation {
             }
             fileOperator.append(base, byteBuffer, contentLength);
             logFileMetadataRegion.recordFileSize(offset);
+            logFileMetadataRegion.recordLastIndex(logs.get(logs.size() - 1).getIndex());
         } finally {
             byteBufferPool.recycle(byteBuffer);
         }
@@ -198,7 +200,7 @@ public class SyncLogFile implements LogOperation {
 
     @Override
     public void exchangeLogFileMetadataRegion(LogFileMetadataRegion logFileMetadataRegion) {
-        logFileMetadataRegion.recordFileSize(this.logFileMetadataRegion.getFileSize());
+        logFileMetadataRegion.copyFrom(this.logFileMetadataRegion);
         this.logFileMetadataRegion.clear();
         this.logFileMetadataRegion = logFileMetadataRegion;
     }

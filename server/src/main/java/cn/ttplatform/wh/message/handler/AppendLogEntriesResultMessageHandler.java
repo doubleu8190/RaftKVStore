@@ -76,7 +76,7 @@ public class AppendLogEntriesResultMessageHandler extends AbstractDistributableH
             int newCommitIndex = context.getNewCommitIndex();
             if (context.canAdvanceCommitIndex(newCommitIndex, currentTerm)) {
                 context.getDataManager().advanceCommitIndex(newCommitIndex);
-                context.advanceLastApplied(message.getLastLogIndex());
+                context.advanceLastApplied(newCommitIndex);
             }
         } else {
             doReplication = true;

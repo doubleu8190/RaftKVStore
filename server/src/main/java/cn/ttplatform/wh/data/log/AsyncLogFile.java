@@ -30,6 +30,7 @@ public class AsyncLogFile implements LogOperation {
         long offset = logFileMetadataRegion.getFileSize();
         long fileSize = append0(offset, log);
         logFileMetadataRegion.recordFileSize(fileSize);
+        logFileMetadataRegion.recordLastIndex(log.getIndex());
         return offset;
     }
 
@@ -61,6 +62,7 @@ public class AsyncLogFile implements LogOperation {
             fileSize = append0(fileSize, logs.get(i));
         }
         logFileMetadataRegion.recordFileSize(fileSize);
+        logFileMetadataRegion.recordLastIndex(logs.get(logs.size() - 1).getIndex());
         return offsets;
     }
 
@@ -132,7 +134,7 @@ public class AsyncLogFile implements LogOperation {
 
     @Override
     public void exchangeLogFileMetadataRegion(LogFileMetadataRegion logFileMetadataRegion) {
-        logFileMetadataRegion.recordFileSize(this.logFileMetadataRegion.getFileSize());
+        logFileMetadataRegion.copyFrom(this.logFileMetadataRegion);
         this.logFileMetadataRegion.clear();
         this.logFileMetadataRegion = logFileMetadataRegion;
     }

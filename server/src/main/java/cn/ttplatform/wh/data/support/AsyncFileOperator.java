@@ -5,6 +5,7 @@ import cn.ttplatform.wh.exception.OperateFileException;
 import cn.ttplatform.wh.support.LRU;
 import cn.ttplatform.wh.support.Pool;
 import lombok.EqualsAndHashCode;
+import lombok.Getter;
 import lombok.ToString;
 import lombok.extern.slf4j.Slf4j;
 
@@ -65,8 +66,11 @@ public class AsyncFileOperator {
             Block removed = kvEntry.getValue();
             removed.cancelExistBit();
             if (removed.dirty()) {
-                // if the removed block is dirty, it will be flushed into disk late.
-                flushStrategy.flush(removed);
+                // Flush synchronously so a dirty block is never evicted and recycled
+                // before its contents reach disk. Otherwise, a later read that reloads
+                // this block from disk would observe stale data. Normal writes remain
+                // asynchronous via the flush strategy below.
+                removed.flush();
             }
         }
         flushStrategy.flush(block);
@@ -236,6 +240,7 @@ public class AsyncFileOperator {
     @EqualsAndHashCode
     public class Block {
 
+        @Getter
         long startOffset;
         long endOffset;
         /**
@@ -247,6 +252,7 @@ public class AsyncFileOperator {
          */
         volatile byte state;
         ByteBuffer byteBuffer;
+        private boolean recycled;
 
         public Block(long offset, boolean load) {
             this.startOffset = offset / blockSize * blockSize;
@@ -280,23 +286,24 @@ public class AsyncFileOperator {
         }
 
         public void flush() {
-            try {
-                if (valid() && dirty()) {
-                    synchronized (this) {
+            synchronized (this) {
+                try {
+                    if (valid() && dirty()) {
                         byteBuffer.position(0);
                         byteBuffer.limit(byteBuffer.capacity());
                         fileChannel.write(byteBuffer, startOffset);
                         state = (byte) (state >>> 1 << 1);
+                        fileChannel.force(true);
                         log.info("flush a dirty block[{}] into {}.", this, file);
                     }
-                    fileChannel.force(true);
-                }
-            } catch (IOException e) {
-                throw new OperateFileException(String.format("failed to write %d bytes into file at offset[%d].", byteBuffer.limit(), startOffset), e);
-            } finally {
-                if (!exist()) {
-                    // the block had been removed from block pool, so we need recycle this block.
-                    recycle();
+                } catch (IOException e) {
+                    throw new OperateFileException(String.format("failed to write %d bytes into file at offset[%d].", byteBuffer.limit(), startOffset), e);
+                } finally {
+                    if (!exist() && !recycled) {
+                        // the block had been removed from block pool, so we need recycle this buffer only once.
+                        recycled = true;
+                        recycle();
+                    }
                 }
             }
         }
@@ -386,15 +393,11 @@ public class AsyncFileOperator {
         }
 
         public synchronized void cancelValidBit() {
-            state = (byte) ((state >>> 3) | (state << 6));
+            state &= ~0x04;
         }
 
         public synchronized void cancelExistBit() {
-            state = (byte) ((state >>> 2) | (state << 7));
-        }
-
-        public long getStartOffset() {
-            return startOffset;
+            state &= ~0x02;
         }
 
         public void recycle() {

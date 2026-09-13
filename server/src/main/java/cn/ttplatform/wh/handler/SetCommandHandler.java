@@ -33,13 +33,14 @@ public class SetCommandHandler extends AbstractDistributableHandler {
     @Override
     public void doHandleInClusterMode(Distributable distributable) {
         SetCommand setCommand = (SetCommand) distributable;
-        int index = context.pendingLog(Log.SET, context.getKvEntrySerializer().serialize(setCommand.getKeyValuePair()));
-        if (!context.tryAddPendingCommand(index, setCommand)) {
+        if (!context.canAcceptPendingCommand()) {
             context.getChannelPool().reply(setCommand.getId(),
                     RequestFailedCommand.builder().id(setCommand.getId())
                             .failedMessage("Server is overloaded, please retry later.").build());
             return;
         }
+        int index = context.pendingLog(Log.SET, context.getKvEntrySerializer().serialize(setCommand.getKeyValuePair()));
+        context.addPendingCommand(index, setCommand);
         // Schedule a coalesced log replication so that multiple SET commands
         // arriving within the coalescing window are batched into a single
         // replication round. The timer is a no-op if one is already active.

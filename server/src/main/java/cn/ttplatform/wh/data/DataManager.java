@@ -24,6 +24,7 @@ import cn.ttplatform.wh.message.InstallSnapshotMessage;
 import cn.ttplatform.wh.support.FixedSizeDirectByteBufferPool;
 import cn.ttplatform.wh.support.Message;
 import cn.ttplatform.wh.support.Pool;
+
 import java.io.File;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -31,9 +32,8 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
-import java.util.TreeMap;
 import java.util.concurrent.ThreadPoolExecutor;
-import java.util.stream.IntStream;
+
 import lombok.Getter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -49,7 +49,6 @@ public class DataManager {
      */
     public static final int MAX_CHUNK_SIZE = 20 * 1024 * 1024;
     private final Logger logger = LoggerFactory.getLogger(DataManager.class);
-    private final TreeMap<Integer, Log> pending = new TreeMap<>();
     private final Pool<ByteBuffer> byteBufferPool;
     private final Pool<ByteBuffer> fixedByteBufferPool;
     private final GlobalContext context;
@@ -113,8 +112,19 @@ public class DataManager {
         }
         this.snapshotBuilder = new SnapshotBuilder(base, byteBufferPool, snapshotFileMetadataRegion,
                 generatingSnapshotFileMetadataRegion);
-        this.commitIndex = logIndexOperation.getMaxIndex();
-        this.nextIndex = commitIndex + 1;
+        int lastIndex = logIndexOperation.isEmpty()
+                ? snapshot.getLastIncludeIndex()
+                : logIndexOperation.getMaxIndex();
+        if (logFileMetadataRegion.getLastIndex() != lastIndex) {
+            logFileMetadataRegion.recordLastIndex(lastIndex);
+        }
+        this.commitIndex = Math.max(snapshot.getLastIncludeIndex(),
+                Math.min(logFileMetadataRegion.getCommitIndex(), lastIndex));
+        if (logFileMetadataRegion.getCommitIndex() != this.commitIndex) {
+            logFileMetadataRegion.recordCommitIndex(this.commitIndex);
+        }
+        logFileMetadataRegion.force();
+        this.nextIndex = lastIndex + 1;
     }
 
     /**
@@ -169,9 +179,6 @@ public class DataManager {
     }
 
     public int getTermOfLastLog() {
-        if (!pending.isEmpty()) {
-            return pending.lastEntry().getValue().getTerm();
-        }
         if (!logIndexOperation.isEmpty()) {
             return logIndexOperation.getLastLogMetaData().getTerm();
         }
@@ -179,10 +186,6 @@ public class DataManager {
     }
 
     public int getTermOfLog(int index) {
-        Log log = pending.get(index);
-        if (log != null) {
-            return log.getTerm();
-        }
         return Optional.ofNullable(logIndexOperation.getLogMetaData(index))
                 .orElseThrow(() -> new IncorrectLogIndexNumberException("not found log meta data for index[" + index + "]."))
                 .getTerm();
@@ -203,12 +206,7 @@ public class DataManager {
 
     public int pendingLog(Log log) {
         log.setIndex(nextIndex);
-        if (!pending.isEmpty() && log.getIndex() != pending.lastEntry().getKey() + 1) {
-            // maybe received an expired message
-            throw new IncorrectLogIndexNumberException(
-                    "The index[" + log.getIndex() + "] number of the log is incorrect ");
-        }
-        pending.put(log.getIndex(), log);
+        appendDurably(log);
         nextIndex++;
         return log.getIndex();
     }
@@ -216,42 +214,52 @@ public class DataManager {
     public void pendingLogs(int index, List<Log> entries) {
         removeAfter(index);
         if (entries != null && !entries.isEmpty()) {
+            int expectedIndex = index + 1;
             for (Log log : entries) {
-                if (log.getType() == Log.OLD_NEW) {
-                    logger.info("receive a OLD_NEW log[{}] from leader", log);
-                    context.applyOldNewConfig(log.getCommand());
-                } else if (log.getType() == Log.NEW) {
-                    logger.info("receive a NEW log[{}] from leader", log);
-                    context.applyNewConfig(log.getCommand());
-                }
-                if (!pending.isEmpty() && log.getIndex() != pending.lastEntry().getKey() + 1) {
-                    // maybe received an expired message
+                if (log.getIndex() != expectedIndex) {
                     throw new IncorrectLogIndexNumberException(
                             "The index[" + log.getIndex() + "] number of the log is incorrect.");
                 }
-                pending.put(log.getIndex(), log);
+                expectedIndex++;
             }
+            long[] offsets = logOperation.append(entries);
+            logIndexOperation.append(entries, offsets);
+            logFileMetadataRegion.recordLastIndex(entries.get(entries.size() - 1).getIndex());
+            logFileMetadataRegion.force();
             nextIndex = entries.get(entries.size() - 1).getIndex() + 1;
             logger.debug("update nextIndex[{}]", nextIndex);
         }
     }
 
+    private void appendDurably(Log log) {
+        int expectedIndex = getIndexOfLastLog() + 1;
+        if (log.getIndex() != expectedIndex) {
+            throw new IncorrectLogIndexNumberException(
+                    "The index[" + log.getIndex() + "] number of the log is incorrect, expected " + expectedIndex);
+        }
+        long offset = logOperation.append(log);
+        logIndexOperation.append(log, offset);
+        logFileMetadataRegion.recordLastIndex(log.getIndex());
+        logFileMetadataRegion.force();
+    }
+
     private void removeAfter(int index) {
+        if (index < commitIndex) {
+            throw new IllegalStateException("cannot truncate committed log at index " + index);
+        }
         if (isEmpty() || index >= getIndexOfLastLog()) {
             return;
         }
         logger.warn("remove logs that index > {}.", index);
         int maxLogIndex = logIndexOperation.getMaxIndex();
         if (index <= maxLogIndex) {
-            pending.clear();
             long logOffset = logIndexOperation.getLogOffset(index + 1);
             logOperation.removeAfter(logOffset);
             logIndexOperation.removeAfter(index);
-        } else {
-            while (!pending.isEmpty() && pending.lastEntry().getKey() > index) {
-                pending.pollLastEntry();
-            }
+            logFileMetadataRegion.recordLastIndex(index);
+            logFileMetadataRegion.force();
         }
+        nextIndex = index + 1;
     }
 
     public boolean checkIndexAndTermIfMatched(int index, int term) {
@@ -324,20 +332,16 @@ public class DataManager {
      * @param newCommitIndex commitIndex
      */
     public void advanceCommitIndex(int newCommitIndex) {
-        int size = newCommitIndex - logIndexOperation.getMaxIndex();
-        List<Log> committedLogs = new ArrayList<>(size);
-        while (!pending.isEmpty() && pending.firstEntry().getKey() <= newCommitIndex) {
-            committedLogs.add(pending.pollFirstEntry().getValue());
+        if (newCommitIndex <= commitIndex) {
+            return;
         }
-        if (committedLogs.size() == 1) {
-            long offset = logOperation.append(committedLogs.get(0));
-            logIndexOperation.append(committedLogs.get(0), offset);
-        } else {
-            long[] offsets = logOperation.append(committedLogs);
-            logIndexOperation.append(committedLogs, offsets);
+        if (newCommitIndex > getIndexOfLastLog()) {
+            throw new IllegalArgumentException("commitIndex exceeds local log: " + newCommitIndex);
         }
         commitIndex = newCommitIndex;
-        logger.info("append {} logs, commitIndex {}", newCommitIndex - committedLogs.size(), commitIndex);
+        logFileMetadataRegion.recordCommitIndex(newCommitIndex);
+        logFileMetadataRegion.force();
+        logger.info("commitIndex {}", commitIndex);
     }
 
     /**
@@ -379,7 +383,9 @@ public class DataManager {
         snapshotBuilder.append(message.getChunk());
         if (message.isDone()) {
             completeBuildingSnapshot(snapshotBuilder, lastIncludeTerm, lastIncludeIndex);
-            commitIndex = lastIncludeIndex;
+            commitIndex = Math.max(commitIndex, lastIncludeIndex);
+            logFileMetadataRegion.recordCommitIndex(commitIndex);
+            logFileMetadataRegion.force();
         }
         return true;
     }
@@ -391,30 +397,46 @@ public class DataManager {
             File newLogFile = FileConstant.newLogFile(base, lastIncludeIndex, lastIncludeTerm);
             File newLogIndexFile = FileConstant.newLogIndexFile(base, lastIncludeIndex, lastIncludeTerm);
             long offset = logIndexOperation.getLogOffset(lastIncludeIndex + 1);
+            int oldLastIndex = getIndexOfLastLog();
+            int resultingLastIndex = offset == -1L ? lastIncludeIndex : oldLastIndex;
+            int resultingCommitIndex = Math.max(commitIndex, lastIncludeIndex);
             try {
                 LogOperation oldLogOperation = this.logOperation;
+                LogOperation newLogOperation;
+                LogIndexOperation oldLogIndexOperation = this.logIndexOperation;
+                LogIndexOperation newLogIndexOperation;
                 ServerProperties properties = context.getProperties();
                 if (properties.isSynLogFlush()) {
-                    logOperation = new SyncLogFile(newLogFile, byteBufferPool, generatingLogFileMetadataRegion);
+                    newLogOperation = new SyncLogFile(newLogFile, byteBufferPool, generatingLogFileMetadataRegion);
                 } else {
-                    logOperation = new AsyncLogFile(newLogFile, properties, fixedByteBufferPool, generatingLogFileMetadataRegion);
+                    newLogOperation = new AsyncLogFile(newLogFile, properties, fixedByteBufferPool, generatingLogFileMetadataRegion);
                 }
                 if (offset != -1L) {
-                    // means that lastIncludeIndex == lastLogIndex
-                    oldLogOperation.transferTo(offset, logOperation);
+                    // Keep the suffix after the snapshot boundary.
+                    oldLogOperation.transferTo(offset, newLogOperation);
                 }
-                logOperation.exchangeLogFileMetadataRegion(logFileMetadataRegion);
+                // 需要先把file size、last index、commit index，记录到generatingLogFileMetadataRegion
+                generatingLogFileMetadataRegion.recordLastIndex(resultingLastIndex);
+                generatingLogFileMetadataRegion.recordCommitIndex(resultingCommitIndex);
+                generatingLogFileMetadataRegion.force();
+                // 将generatingLogFileMetadataRegion中的内容转移到logFileMetadataRegion中，并替换newLogOperation中的logFileMetadataRegion
+                newLogOperation.exchangeLogFileMetadataRegion(logFileMetadataRegion);
+                this.logOperation = newLogOperation;
+                nextIndex = resultingLastIndex + 1;
                 ThreadPoolExecutor subTaskExecutor = context.getSubTaskExecutor();
                 subTaskExecutor.execute(oldLogOperation::close);
-                subTaskExecutor.execute(logIndexOperation::close);
+                subTaskExecutor.execute(oldLogIndexOperation::close);
                 if (properties.isSynLogFlush()) {
-                    logIndexOperation = new SyncLogIndexFile(newLogIndexFile, generatingLogIndexFileMetadataRegion,
+                    newLogIndexOperation = new SyncLogIndexFile(newLogIndexFile, generatingLogIndexFileMetadataRegion,
                             byteBufferPool, snapshot.getLastIncludeIndex());
                 } else {
-                    logIndexOperation = new AsyncLogIndexFile(newLogIndexFile, properties, fixedByteBufferPool,
+                    newLogIndexOperation = new AsyncLogIndexFile(newLogIndexFile, properties, fixedByteBufferPool,
                             snapshot.getLastIncludeIndex(), generatingLogIndexFileMetadataRegion);
                 }
-                logIndexOperation.exchangeLogFileMetadataRegion(logIndexFileMetadataRegion);
+                // 这里不需要更新generatingLogIndexFileMetadataRegion，因为此时新的logIndexFile还没写入内容
+                // 只需要替换newLogIndexOperation中的logIndexFileMetadataRegion即可，通过rebuildIndexFile可以修正Metadata
+                newLogIndexOperation.exchangeLogFileMetadataRegion(logIndexFileMetadataRegion);
+                this.logIndexOperation = newLogIndexOperation;
                 if (!logOperation.isEmpty() && logIndexOperation.isEmpty()) {
                     rebuildIndexFile();
                 }
@@ -441,8 +463,8 @@ public class DataManager {
         }
         int maxLogIndex = logIndexOperation.getMaxIndex();
         if (index > maxLogIndex) {
-            logger.debug("index[{}] > maxEntryIndex[{}], find log from pending.", index, maxLogIndex);
-            return pending.get(index);
+            logger.debug("index[{}] > maxEntryIndex[{}].", index, maxLogIndex);
+            return null;
         }
         return logOperation.getLog(logIndexOperation.getLogOffset(index), logIndexOperation.getLogOffset(index + 1));
     }
@@ -471,9 +493,7 @@ public class DataManager {
         List<Log> res = new ArrayList<>(to - from);
         int maxLogIndex = logIndexOperation.getMaxIndex();
         if (from > maxLogIndex) {
-            // 如果from索引在文件中最大索引之后，直接从pending中获取
-            IntStream.range(from, to).forEach(index -> res.add(pending.get(index)));
-            return res;
+            return Collections.emptyList();
         }
         long start = logIndexOperation.getLogOffset(from);
         if (start == -1L) {
@@ -491,8 +511,6 @@ public class DataManager {
             end = logOperation.size();
         }
         logOperation.loadLogsIntoList(start, end, res);
-        from = maxLogIndex + 1;
-        IntStream.range(from, to).forEach(index -> res.add(pending.get(index)));
         return res;
     }
 
@@ -501,7 +519,7 @@ public class DataManager {
     }
 
     public boolean isEmpty() {
-        return pending.isEmpty() && logOperation.isEmpty() && logIndexOperation.isEmpty();
+        return logOperation.isEmpty() && logIndexOperation.isEmpty();
     }
 
     public void close() {
