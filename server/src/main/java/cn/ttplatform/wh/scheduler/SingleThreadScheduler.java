@@ -7,6 +7,7 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * @author Wang Hao
@@ -17,6 +18,7 @@ public class SingleThreadScheduler implements Scheduler {
     private final ServerProperties properties;
     private final ScheduledExecutorService scheduler;
     private final ThreadPoolExecutor executor;
+    private volatile boolean closed;
 
     public SingleThreadScheduler(ServerProperties properties, ThreadPoolExecutor executor) {
         this.properties = properties;
@@ -26,30 +28,63 @@ public class SingleThreadScheduler implements Scheduler {
 
     @Override
     public ScheduledFuture<?> scheduleElectionTimeoutTask(Runnable task) {
+        if (closed) {
+            return null;
+        }
         int maxElectionTimeout = properties.getMaxElectionTimeout();
         int minElectionTimeout = properties.getMinElectionTimeout();
         int timeout = ThreadLocalRandom.current().nextInt(maxElectionTimeout - minElectionTimeout) + minElectionTimeout;
-        return scheduler.schedule(createTask(task), timeout, TimeUnit.MILLISECONDS);
+        try {
+            return scheduler.schedule(createTask(task), timeout, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException e) {
+            return null;
+        }
     }
 
     @Override
     public ScheduledFuture<?> scheduleLogReplicationTask(Runnable task) {
+        if (closed) {
+            return null;
+        }
         long delay = properties.getLogReplicationDelay();
         long interval = properties.getLogReplicationInterval();
-        return scheduler.scheduleWithFixedDelay(createTask(task), delay, interval, TimeUnit.MILLISECONDS);
+        try {
+            return scheduler.scheduleWithFixedDelay(createTask(task), delay, interval, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException e) {
+            return null;
+        }
     }
 
     @Override
     public ScheduledFuture<?> scheduleOnce(Runnable task, long delay) {
-        return scheduler.schedule(createTask(task), delay, TimeUnit.MILLISECONDS);
+        if (closed) {
+            return null;
+        }
+        try {
+            return scheduler.schedule(createTask(task), delay, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException e) {
+            return null;
+        }
     }
 
     public Runnable createTask(Runnable task) {
-        return () -> executor.execute(task);
+        return () -> {
+            if (closed || executor.isShutdown()) {
+                return;
+            }
+            try {
+                executor.execute(task);
+            } catch (RejectedExecutionException e) {
+                // A scheduled wrapper may already be running while shutdown
+                // closes the core executor. That race is expected during node
+                // teardown and must not escape from a scheduler thread.
+            }
+        };
     }
 
     @Override
     public void close() {
+        closed = true;
         scheduler.shutdownNow();
     }
 

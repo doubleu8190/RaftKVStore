@@ -87,11 +87,15 @@ public class Endpoint implements Comparable<Endpoint> {
     }
 
     public void updateMatchHelperState(boolean matched) {
-        if (quickMatchHelper.canContinue()) {
-            quickMatchHelper.updateEdge(matched);
-        } else {
-            quickMatchHelper.complete(matched);
+        if (quickMatchHelper.cannotContinue()) {
             matchComplete = true;
+            quickMatchHelper.complete();
+            return;
+        }
+        quickMatchHelper.updateEdge(matched);
+        if (quickMatchHelper.cannotContinue()) {
+            matchComplete = true;
+            quickMatchHelper.complete();
         }
     }
 
@@ -123,8 +127,8 @@ public class Endpoint implements Comparable<Endpoint> {
             return (rightEdge - leftEdge) / 2 + leftEdge;
         }
 
-        public boolean canContinue() {
-            return leftEdge < rightEdge;
+        public boolean cannotContinue() {
+            return leftEdge > rightEdge;
         }
 
         public void updateEdge(boolean matched) {
@@ -140,13 +144,7 @@ public class Endpoint implements Comparable<Endpoint> {
             }
         }
 
-        public void complete(boolean matched) {
-            assert leftEdge == rightEdge;
-            if (matched) {
-                matchIndex = leftEdge;
-                nextIndex = leftEdge + 1;
-                return;
-            }
+        public void complete() {
             if (lastMatched) {
                 matchIndex = lastMatchIndex;
                 nextIndex = lastMatchIndex + 1;

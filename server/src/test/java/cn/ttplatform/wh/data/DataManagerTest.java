@@ -8,33 +8,34 @@ import cn.ttplatform.wh.support.DirectByteBufferPool;
 import cn.ttplatform.wh.group.Cluster;
 import cn.ttplatform.wh.group.Endpoint;
 import cn.ttplatform.wh.support.Message;
-
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.IntStream;
-
 import org.junit.Assert;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 
-/**
- * @author Wang Hao
- * @date 2021/6/5 9:50
- */
 public class DataManagerTest {
+
+    @Rule
+    public TemporaryFolder temporaryFolder = new TemporaryFolder();
 
     DataManager dataManager;
 
     @Before
     public void setUp() throws Exception {
+        Path base = temporaryFolder.newFolder("raft-data").toPath();
         ServerProperties properties = new ServerProperties();
+        properties.setBase(base.toFile());
         GlobalContext context = GlobalContext.builder().properties(properties)
             .byteBufferPool(new DirectByteBufferPool(10, 1024 * 1024, 16 * 1024 * 1024)).build();
         Cluster cluster = new Cluster(context);
         context.setCluster(cluster);
         dataManager = new DataManager(context);
     }
-
     @Test
     public void getLastIncludeIndex() {
         Assert.assertEquals(0, dataManager.getLastIncludeIndex());
@@ -66,7 +67,7 @@ public class DataManagerTest {
     public void pendingLogs() {
         int count = 10000;
         List<Log> logs = new ArrayList<>(count);
-        IntStream.range(0, count).forEach(index -> {
+        IntStream.range(1, count + 1).forEach(index -> {
             logs.add(LogFactory.createEntry(0, 1, index, new byte[0]));
         });
         dataManager.pendingLogs(0, logs);

@@ -11,6 +11,7 @@ public class ErrorMessage {
 
     public static final String CLUSTER_SIZE_ERROR = "cluster size can't be less than 3";
     public static final String CLUSTER_CONFIG_ERROR = "cluster config must not be null.";
+    public static final String INVALID_CLUSTER_CHANGE_CONFIG = "cluster change config is invalid.";
     public static final String CREATE_FILE_ERROR = "failed to create file.";
     public static final String RENAME_FILE_ERROR = "failed to rename file.";
     public static final String CLOSE_FILE_ERROR = "failed to close file.";

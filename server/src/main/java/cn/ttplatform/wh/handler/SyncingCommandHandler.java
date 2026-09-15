@@ -31,6 +31,10 @@ public class SyncingCommandHandler extends AbstractDistributableHandler {
     public void doHandleInSingleMode(Distributable distributable) {
         SyncingCommand cmd = (SyncingCommand) distributable;
         EndpointMetaData followerMetaData = cmd.getFollowerMetaData();
+        // A singleton node writes a local no-op before it can receive this
+        // command. That history is not part of the cluster being joined.
+        context.getDataManager().resetForClusterBootstrap();
+        context.getStateMachine().resetForClusterBootstrap();
         String clusterInfo = cmd.getLeaderMetaData().toString() + " " + followerMetaData.toString();
         context.setProperty("clusterInfo", clusterInfo);
         context.setProperty("connectorHost", followerMetaData.getHost());

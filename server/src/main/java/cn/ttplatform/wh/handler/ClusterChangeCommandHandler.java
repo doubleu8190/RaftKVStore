@@ -8,10 +8,11 @@ import cn.ttplatform.wh.constant.ErrorMessage;
 import cn.ttplatform.wh.group.EndpointMetaData;
 import cn.ttplatform.wh.group.Phase;
 import cn.ttplatform.wh.support.AbstractDistributableHandler;
-import cn.ttplatform.wh.support.ChannelPool;
 import cn.ttplatform.wh.support.Distributable;
+
 import java.util.HashSet;
 import java.util.Set;
+
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -22,11 +23,9 @@ import lombok.extern.slf4j.Slf4j;
 public class ClusterChangeCommandHandler extends AbstractDistributableHandler {
 
     private final RequestFailedCommand requestFailedCommand = new RequestFailedCommand();
-    private final ChannelPool channelPool;
 
     public ClusterChangeCommandHandler(GlobalContext context) {
         super(context);
-        this.channelPool = context.getChannelPool();
     }
 
     @Override
@@ -40,16 +39,19 @@ public class ClusterChangeCommandHandler extends AbstractDistributableHandler {
     public void doHandleInClusterMode(Distributable distributable) {
         ClusterChangeCommand cmd = (ClusterChangeCommand) distributable;
         log.info("receive an ClusterChangeCommand");
-        if (!context.setCurrentClusterChangeTask(cmd) || context.currentPhase() != Phase.STABLE) {
-            log.info("there is a ClusterChangeCommand being executed, or the phase[{}] is not STABLE.", context.currentPhase());
-            context.removeClusterChangeTask();
-            requestFailedCommand.setId(cmd.getId());
-            requestFailedCommand.setFailedMessage(ErrorMessage.CLUSTER_CHANGE_IN_PROGRESS);
-            channelPool.reply(cmd.getId(), requestFailedCommand);
+        if (context.currentPhase() != Phase.STABLE) {
+            log.info("the phase[{}] is not STABLE.", context.currentPhase());
+            replyFailure(cmd.getId(), String.format(ErrorMessage.NOT_STABLE_PHASE, context.currentPhase()));
+        } else if (!isValidConfig(cmd.getNewConfig())) {
+            log.info("reject invalid cluster change config: {}", cmd.getNewConfig());
+            replyFailure(cmd.getId(), ErrorMessage.INVALID_CLUSTER_CHANGE_CONFIG);
+        } else if (!context.setCurrentClusterChangeTask(cmd)) {
+            log.info("there is a ClusterChangeCommand being executed");
+            replyFailure(cmd.getId(), ErrorMessage.CLUSTER_CHANGE_IN_PROGRESS);
         } else {
             Set<String> newConfigStr = cmd.getNewConfig();
             Set<EndpointMetaData> newConfig = new HashSet<>((int) (newConfigStr.size() / 0.75f) + 1);
-            newConfigStr.forEach(metaData -> newConfig.add(new EndpointMetaData(metaData)));
+            newConfigStr.forEach(metaData -> newConfig.add(new EndpointMetaData(metaData.trim())));
             if (context.updateNewConfig(newConfig)) {
                 // If there is no added node, go directly to the OLD_NEW phase
                 log.info("there is no added node");
@@ -58,6 +60,36 @@ public class ClusterChangeCommandHandler extends AbstractDistributableHandler {
                 context.enterSyncingPhase();
             }
         }
+    }
+
+    private boolean isValidConfig(Set<String> config) {
+        if (config == null || config.isEmpty()) {
+            return false;
+        }
+        Set<String> nodeIds = new HashSet<>();
+        try {
+            for (String metadata : config) {
+                if (metadata == null || metadata.isBlank()) {
+                    return false;
+                }
+                EndpointMetaData endpoint = new EndpointMetaData(metadata.trim());
+                if (endpoint.getNodeId().isBlank() || endpoint.getHost().isBlank()
+                        || endpoint.getCommandPort() < 1 || endpoint.getCommandPort() > 65535
+                        || endpoint.getConnectorPort() < 1 || endpoint.getConnectorPort() > 65535
+                        || !nodeIds.add(endpoint.getNodeId())) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    private void replyFailure(String commandId, String message) {
+        requestFailedCommand.setId(commandId);
+        requestFailedCommand.setFailedMessage(message);
+        context.getChannelPool().reply(commandId, requestFailedCommand);
     }
 
     @Override

@@ -3,6 +3,7 @@ package cn.ttplatform.wh.support;
 import cn.ttplatform.wh.config.RunMode;
 import cn.ttplatform.wh.constant.ErrorMessage;
 import cn.ttplatform.wh.GlobalContext;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * @author Wang Hao
@@ -18,11 +19,20 @@ public abstract class AbstractDistributableHandler implements DistributableHandl
 
     @Override
     public void handle(Distributable distributable) {
+        if (context.isClosed()) {
+            return;
+        }
         RunMode mode = context.getNode().getMode();
-        if (mode == RunMode.SINGLETON) {
-            context.getExecutor().execute(() -> doHandleInSingleMode(distributable));
-        } else {
-            context.getExecutor().execute(() -> doHandleInClusterMode(distributable));
+        try {
+            if (mode == RunMode.SINGLETON) {
+                context.getExecutor().execute(() -> doHandleInSingleMode(distributable));
+            } else {
+                context.getExecutor().execute(() -> doHandleInClusterMode(distributable));
+            }
+        } catch (RejectedExecutionException e) {
+            // A channel can receive a final packet while Node.stop() is
+            // tearing down the core executor.  The node is already closed,
+            // so dropping that packet is the only safe action.
         }
     }
 

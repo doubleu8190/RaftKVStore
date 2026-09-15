@@ -45,11 +45,11 @@ public class SyncFileOperator {
         }
     }
 
-    public void append(long position, ByteBuffer byteBuffer, int length) {
+    public int append(long position, ByteBuffer byteBuffer, int length) {
         byteBuffer.limit(length);
         byteBuffer.position(0);
         try {
-            fileChannel.write(byteBuffer, position);
+            return fileChannel.write(byteBuffer, position);
         } catch (IOException e) {
             throw new OperateFileException(String.format("failed to write %d bytes into file at position[%d].", length, position), e);
         }

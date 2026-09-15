@@ -25,7 +25,7 @@ public class ClientChannelInitializer extends ChannelInitializer<SocketChannel> 
     private static final int LINKED_BUFFER_POOL_SIZE = 16;
 
     private final ClientDuplexChannelHandler channelHandler;
-    private final DistributableCodec codec;
+    private final DistributableSerializerRegistry registry;
 
     public ClientChannelInitializer(ClientDuplexChannelHandler channelHandler) {
         this.channelHandler = channelHandler;
@@ -42,13 +42,16 @@ public class ClientChannelInitializer extends ChannelInitializer<SocketChannel> 
         registry.register(new RequestFailedCommandSerializer(bufferPool));
         registry.register(new GetClusterInfoCommandSerializer(bufferPool));
         registry.register(new GetClusterInfoResultCommandSerializer(bufferPool));
-        this.codec = new DistributableCodec(registry);
+        this.registry = registry;
     }
 
     @Override
     protected void initChannel(SocketChannel ch) {
         ch.pipeline()
-            .addLast("codec", codec)
+            // ByteToMessageCodec is stateful and is intentionally not
+            // sharable.  A client reconnect reuses this initializer, so a
+            // fresh codec is required for every channel.
+            .addLast("codec", new DistributableCodec(registry))
             .addLast("handler", channelHandler);
     }
 }

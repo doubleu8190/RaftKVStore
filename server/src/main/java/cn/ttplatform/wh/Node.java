@@ -60,8 +60,12 @@ public class Node {
 
     public synchronized void stop() {
         if (start) {
-            nodeState.close();
+            start = false;
+            if (role != null) {
+                role.cancelTask();
+            }
             server.stop();
+            nodeState.close();
             context.close();
         }
     }
@@ -120,6 +124,9 @@ public class Node {
 
     public void changeToFollower(int term, String leaderId, String voteTo, int oldVoteCounts, int newVoteCounts,
                                  long lastHeartBeat) {
+        if (!start || context.isClosed()) {
+            return;
+        }
         int voteCounts = getVoteCounts(oldVoteCounts, newVoteCounts);
         Follower follower;
         if (role.getType() != RoleType.FOLLOWER) {
@@ -142,10 +149,13 @@ public class Node {
         follower.setVoteTo(voteTo);
         follower.setLastHeartBeat(lastHeartBeat);
         this.role = follower;
-        log.info("become follower.");
+        log.info("node[{}] become follower in term[{}], leaderId[{}]", selfId, term, leaderId);
     }
 
     public void changeToCandidate(int term, int oldVoteCounts, int newVoteCounts) {
+        if (!start || context.isClosed()) {
+            return;
+        }
         int voteCounts = getVoteCounts(oldVoteCounts, newVoteCounts);
         Candidate candidate;
         if (role.getType() != RoleType.CANDIDATE) {
@@ -166,10 +176,13 @@ public class Node {
         candidate.setScheduledFuture(context.electionTimeoutTask());
         candidate.setVoteCounts(voteCounts);
         this.role = candidate;
-        log.info("become candidate.");
+        log.info("node[{}] become candidate in term[{}]", selfId, term);
     }
 
     public void changeToLeader(int term) {
+        if (!start || context.isClosed()) {
+            return;
+        }
         Leader leader;
         if (role.getType() != RoleType.LEADER) {
             nodeState.setCurrentTerm(term);
@@ -188,9 +201,19 @@ public class Node {
         this.role = leader;
         int index = context.pendingLog(Log.NO_OP_TYPE, new byte[0]);
         context.getCluster().resetReplicationStates(context.getDataManager().getLastIncludeIndex() + 1, index);
+        // If the previous leader committed C_old,new and then failed before
+        // C_new, this node may still be in OLD_NEW after replaying the
+        // committed prefix. Its in-memory phase alone is not enough: a node
+        // that was in OLD_NEW while the joint entry was still uncommitted must
+        // not assume the entry was committed. Only continue when the last
+        // committed entry is actually C_old,new.
+        if (context.currentPhase() == cn.ttplatform.wh.group.Phase.OLD_NEW
+                && context.hasCommittedLogType(Log.OLD_NEW)) {
+            context.enterNewPhase();
+        }
         leader.setScheduledFuture(context.logReplicationTask(true));
         if (log.isInfoEnabled()) {
-            log.info("become leader.");
+            log.info("node[{}] become leader in term[{}]", selfId, term);
             log.info("reset all node replication state with nextIndex[{}]", index);
             log.info("pending first no op log in this term, then start log replicating");
         }
@@ -212,10 +235,16 @@ public class Node {
                 this.mappedByteBuffer = fileChannel.map(FileChannel.MapMode.READ_WRITE, NODE_STATE_SPACE_POSITION,
                         NODE_STATE_SPACE_SIZE);
                 this.spaceSize = mappedByteBuffer.getInt();
+                if (spaceSize < 0 || spaceSize > NODE_STATE_SPACE_SIZE) {
+                    throw new OperateFileException("invalid node state space size: " + spaceSize);
+                }
                 if (spaceSize < VOTE_TO_POSITION) {
                     updateSpaceSize(VOTE_TO_POSITION - spaceSize);
                 }
                 this.term = mappedByteBuffer.getInt(TERM_POSITION);
+                if (term < 0) {
+                    throw new OperateFileException("invalid node state term: " + term);
+                }
                 this.voteTo = getVoteTo();
             } catch (IOException e) {
                 throw new OperateFileException(

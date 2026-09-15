@@ -31,11 +31,15 @@ public class InstallSnapshotMessageHandler extends AbstractDistributableHandler 
     @Override
     public void doHandleInClusterMode(Distributable distributable) {
         InstallSnapshotMessage message = (InstallSnapshotMessage) distributable;
-        InstallSnapshotResultMessage resultMessage = process(message);
-        context.sendMessage(resultMessage, message.getSourceId());
+        InstallSnapshotResultMessage resultMessage = process(message, deferredResult ->
+                context.sendMessage(deferredResult, message.getSourceId()));
+        if (resultMessage != null) {
+            context.sendMessage(resultMessage, message.getSourceId());
+        }
     }
 
-    private InstallSnapshotResultMessage process(InstallSnapshotMessage message) {
+    private InstallSnapshotResultMessage process(InstallSnapshotMessage message,
+                                                 java.util.function.Consumer<InstallSnapshotResultMessage> deferredResult) {
         int term = message.getTerm();
         Role role = context.getNode().getRole();
         int currentTerm = role.getTerm();
@@ -43,22 +47,31 @@ public class InstallSnapshotMessageHandler extends AbstractDistributableHandler 
             return InstallSnapshotResultMessage.builder().term(currentTerm).success(false).build();
         }
         if (term > currentTerm) {
-            return installSnapshot(message);
+            return installSnapshot(message, deferredResult);
         }
         RoleType roleType = role.getType();
         if (roleType == LEADER) {
             log.warn("receive install snapshot message from another leader {}, ignore", message.getSourceId());
             return null;
         }
-        return installSnapshot(message);
+        return installSnapshot(message, deferredResult);
     }
 
-    private InstallSnapshotResultMessage installSnapshot(InstallSnapshotMessage message) {
+    private InstallSnapshotResultMessage installSnapshot(InstallSnapshotMessage message,
+                                                         java.util.function.Consumer<InstallSnapshotResultMessage> deferredResult) {
         context.getNode().changeToFollower(message.getTerm(), null, null, 0, 0, System.currentTimeMillis());
         boolean installRes;
         try {
-            installRes = context.getDataManager().installSnapshot(message);
-        } catch (UnsupportedOperationException e) {
+            if (message.isDone()) {
+                installRes = context.getDataManager().installSnapshot(message, () -> {
+                    log.info("install snapshot task is completed, then apply snapshot");
+                    context.applySnapshot(message.getLastIncludeIndex());
+                    deferredResult.accept(successResult(message));
+                });
+            } else {
+                installRes = context.getDataManager().installSnapshot(message);
+            }
+        } catch (UnsupportedOperationException | IllegalArgumentException e) {
             // means that maybe message is expired or leader had changed but the offset is incorrect.
             log.error(e.getMessage());
             return InstallSnapshotResultMessage.builder().term(message.getTerm()).success(false).build();
@@ -67,9 +80,15 @@ public class InstallSnapshotMessageHandler extends AbstractDistributableHandler 
             return InstallSnapshotResultMessage.builder().term(message.getTerm()).success(false).build();
         }
         if (message.isDone()) {
-            log.info("install snapshot task is completed, then apply snapshot");
-            context.applySnapshot(message.getLastIncludeIndex());
+            // The result must be sent after the snapshot has been exchanged
+            // and applied.  Otherwise the leader can immediately send log
+            // entries while this node still exposes the previous state.
+            return null;
         }
+        return successResult(message);
+    }
+
+    private InstallSnapshotResultMessage successResult(InstallSnapshotMessage message) {
         return InstallSnapshotResultMessage.builder()
                 .offset(message.getOffset() + message.getChunk().length)
                 .term(message.getTerm())

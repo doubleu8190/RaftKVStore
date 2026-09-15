@@ -17,12 +17,15 @@ import io.netty.channel.ChannelFuture;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.nio.NioSocketChannel;
-import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -40,6 +43,8 @@ public class DefaultRaftKVClient implements RaftKVClient, BlockingRaftKVClient,
 
     private static final long DEFAULT_TIMEOUT_MS = 5000L;
     private static final int DEFAULT_CONNECT_TIMEOUT_MS = 5000;
+    private static final Pattern ENDPOINT_PATTERN = Pattern.compile(
+        "\\s*([^,\\s\\[\\]{}]+)\\s*,\\s*([^,\\s\\[\\]{}]+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)");
 
     private final ClientProperties properties;
     private final ClientDuplexChannelHandler channelHandler;
@@ -188,36 +193,29 @@ public class DefaultRaftKVClient implements RaftKVClient, BlockingRaftKVClient,
             return;
         }
 
-        // Format: {nodeId,host,cmdPort,connPort} {nodeId,host,cmdPort,connPort} ...
-        // We need to find the leader's entry
-        String[] entries = endpointMetaData.trim().split("\\{|\\}");
-        for (String entry : entries) {
-            if (entry == null || entry.trim().isEmpty()) {
-                continue;
-            }
-            String trimmed = entry.trim();
-            if (trimmed.startsWith(leaderId + ",")) {
-                String[] parts = trimmed.split(",");
-                if (parts.length >= 4) {
-                    final String host = parts[1];
-                    final int port = Integer.parseInt(parts[2]);
-                    log.info("Reconnecting to leader {} at {}:{}", leaderId, host, port);
-                    // Reconnect on a separate thread to avoid blocking the Netty event loop
-                    Thread reconnectThread = new Thread(() -> {
-                        try {
-                            connect(host, port);
-                            resendPendingCommands();
-                        } catch (Exception e) {
-                            log.error("Failed to reconnect to leader: {}", e.getMessage());
-                            failPendingRequests(e);
-                        } finally {
-                            channelHandler.finishRedirect();
-                        }
-                    }, "raft-client-reconnect");
-                    reconnectThread.setDaemon(true);
-                    reconnectThread.start();
-                    return;
-                }
+        // Accept the list form emitted by Cluster as well as the older brace form.
+        String targetLeaderId = leaderId == null ? null : leaderId.trim();
+        Matcher matcher = ENDPOINT_PATTERN.matcher(endpointMetaData);
+        while (matcher.find()) {
+            if (targetLeaderId != null && targetLeaderId.equals(matcher.group(1).trim())) {
+                final String host = matcher.group(2);
+                final int port = Integer.parseInt(matcher.group(3));
+                log.info("Reconnecting to leader {} at {}:{}", leaderId, host, port);
+                // Reconnect on a separate thread to avoid blocking the Netty event loop
+                Thread reconnectThread = new Thread(() -> {
+                    try {
+                        connect(host, port);
+                        resendPendingCommands();
+                    } catch (Exception e) {
+                        log.error("Failed to reconnect to leader: {}", e.getMessage());
+                        failPendingRequests(e);
+                    } finally {
+                        channelHandler.finishRedirect();
+                    }
+                }, "raft-client-reconnect");
+                reconnectThread.setDaemon(true);
+                reconnectThread.start();
+                return;
             }
         }
 
@@ -311,16 +309,12 @@ public class DefaultRaftKVClient implements RaftKVClient, BlockingRaftKVClient,
 
     public ResponseFuture<Boolean> addNode(String nodeId, String host, int port,
                                            int connectorPort, long timeoutMs) {
-        // Build new config by adding the new node to the existing cluster
         String newNodeEndpoint = nodeId + "," + host + "," + port + "," + connectorPort;
-        Set<String> newConfig = new HashSet<>();
-        newConfig.add(newNodeEndpoint);
-
-        ClusterChangeCommand command = ClusterChangeCommand.builder()
-            .id(newId())
-            .newConfig(newConfig)
-            .build();
-        return sendCommand(command, timeoutMs);
+        return submitMembershipChange(timeoutMs, currentConfig -> {
+            removeEndpoint(currentConfig, nodeId);
+            currentConfig.add(newNodeEndpoint);
+            return currentConfig;
+        });
     }
 
     @Override
@@ -343,16 +337,15 @@ public class DefaultRaftKVClient implements RaftKVClient, BlockingRaftKVClient,
     }
 
     public ResponseFuture<Boolean> removeNode(String nodeId, long timeoutMs) {
-        // Remove by passing an empty config that doesn't include the removed node
-        Set<String> newConfig = new HashSet<>();
-        // Note: the actual removal mechanism depends on the server implementation
-        // The server's ClusterChangeCommandHandler parses the new config from the request
-
-        ClusterChangeCommand command = ClusterChangeCommand.builder()
-            .id(newId())
-            .newConfig(newConfig)
-            .build();
-        return sendCommand(command, timeoutMs);
+        return submitMembershipChange(timeoutMs, currentConfig -> {
+            if (!removeEndpoint(currentConfig, nodeId)) {
+                throw new ClientException("Node is not present in the current configuration: " + nodeId);
+            }
+            if (currentConfig.isEmpty()) {
+                throw new ClientException("Cluster configuration must contain at least one node");
+            }
+            return currentConfig;
+        });
     }
 
     @Override
@@ -367,6 +360,93 @@ public class DefaultRaftKVClient implements RaftKVClient, BlockingRaftKVClient,
     }
 
     // ---- Internal helpers ----
+
+    /**
+     * Build a complete configuration before sending a membership command.
+     *
+     * <p>The wire command contains the complete target configuration, not a
+     * delta. Fetching the current configuration first is important for both
+     * add and remove: sending only the new node would accidentally replace the
+     * whole cluster, while sending an empty set can make quorum calculation
+     * fail.</p>
+     */
+    private ResponseFuture<Boolean> submitMembershipChange(long timeoutMs,
+                                                             Function<Set<String>, Set<String>> transform) {
+        ResponseFuture<Boolean> result = ResponseFuture.create(newId(), timeoutMs);
+        long startNanos = System.nanoTime();
+        final ResponseFuture<ClusterInfo> infoFuture;
+        try {
+            infoFuture = getClusterInfo(timeoutMs);
+        } catch (Exception e) {
+            result.completeExceptionally(e);
+            return result;
+        }
+        infoFuture.whenComplete((info, error) -> {
+            if (error != null) {
+                result.completeExceptionally(error);
+                return;
+            }
+            if (result.isDone()) {
+                return;
+            }
+            try {
+                Set<String> currentConfig = parseEndpointConfig(info == null ? null : info.getOldConfig());
+                Set<String> newConfig = transform.apply(currentConfig);
+                if (newConfig == null || newConfig.isEmpty()) {
+                    throw new ClientException("Cluster configuration must contain at least one node");
+                }
+                long remainingMs = remainingTimeoutMillis(timeoutMs, startNanos);
+                ClusterChangeCommand command = ClusterChangeCommand.builder()
+                    .id(newId())
+                    .newConfig(newConfig)
+                    .build();
+                ResponseFuture<Boolean> commandFuture = sendCommand(command, remainingMs);
+                commandFuture.whenComplete((success, commandError) -> {
+                    if (commandError != null) {
+                        result.completeExceptionally(commandError);
+                    } else {
+                        result.complete(success);
+                    }
+                });
+            } catch (Exception e) {
+                result.completeExceptionally(e);
+            }
+        });
+        return result;
+    }
+
+    private Set<String> parseEndpointConfig(String config) {
+        if (config == null || config.isBlank()) {
+            throw new ClientException("Server returned an empty cluster configuration");
+        }
+        Set<String> endpoints = new LinkedHashSet<>();
+        Matcher matcher = ENDPOINT_PATTERN.matcher(config);
+        while (matcher.find()) {
+            endpoints.add(matcher.group(1).trim() + ","
+                + matcher.group(2).trim() + ","
+                + matcher.group(3).trim() + ","
+                + matcher.group(4).trim());
+        }
+        if (endpoints.isEmpty()) {
+            throw new ClientException("Server returned an invalid cluster configuration: " + config);
+        }
+        return endpoints;
+    }
+
+    private boolean removeEndpoint(Set<String> endpoints, String nodeId) {
+        return endpoints.removeIf(endpoint -> {
+            Matcher matcher = ENDPOINT_PATTERN.matcher(endpoint);
+            return matcher.matches() && nodeId != null && nodeId.equals(matcher.group(1).trim());
+        });
+    }
+
+    private long remainingTimeoutMillis(long timeoutMs, long startNanos) {
+        if (timeoutMs <= 0) {
+            return timeoutMs;
+        }
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+        return Math.max(1L, timeoutMs - elapsedMs);
+    }
 
     @SuppressWarnings("unchecked")
     private <T> ResponseFuture<T> sendCommand(

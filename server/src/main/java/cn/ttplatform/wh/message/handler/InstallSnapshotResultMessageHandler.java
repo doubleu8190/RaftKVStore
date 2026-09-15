@@ -64,6 +64,10 @@ public class InstallSnapshotResultMessageHandler extends AbstractDistributableHa
             installSnapshotMessage = context.getDataManager().createInstallSnapshotMessage(currentTerm, 0L, context.getProperties().getMaxTransferSize());
         }
 
+        if (installSnapshotMessage == null) {
+            endpoint.setReplicating(false);
+            return;
+        }
         context.sendMessage(installSnapshotMessage, endpoint);
         endpoint.setReplicating(true);
         endpoint.setLastHeartBeat(System.currentTimeMillis());

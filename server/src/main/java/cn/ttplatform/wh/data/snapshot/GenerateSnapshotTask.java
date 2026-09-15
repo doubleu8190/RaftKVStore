@@ -3,6 +3,7 @@ package cn.ttplatform.wh.data.snapshot;
 import cn.ttplatform.wh.GlobalContext;
 import cn.ttplatform.wh.StateMachine;
 import cn.ttplatform.wh.data.DataManager;
+import cn.ttplatform.wh.data.log.Log;
 import cn.ttplatform.wh.exception.OperateFileException;
 import lombok.extern.slf4j.Slf4j;
 
@@ -29,11 +30,30 @@ public class GenerateSnapshotTask implements Runnable {
     public void run() {
         log.info("log file size more than SnapshotGenerateThreshold then generate snapshot");
         StateMachine stateMachine = context.getStateMachine();
+        DataManager dataManager = context.getDataManager();
+        // Snapshot generation is asynchronous.  A follower can be installing
+        // a newer snapshot while this task is waiting in the sub-task queue;
+        // in that case the captured index has already been compacted and its
+        // log term no longer exists.  Treat the task as obsolete instead of
+        // failing the worker (and leaving StateMachine.generating=true).
+        if (context.isClosed() || lastIncludeIndex <= dataManager.getLastIncludeIndex()) {
+            stateMachine.stopGenerating();
+            return;
+        }
+        Log lastLog = dataManager.getLog(lastIncludeIndex);
+        if (lastLog == null) {
+            log.debug("skip obsolete snapshot task at index {}", lastIncludeIndex);
+            stateMachine.stopGenerating();
+            return;
+        }
         byte[] snapshotData = stateMachine.generateSnapshotData();
         log.info("had generated snapshot data, size is {}.", snapshotData.length);
+        if (context.isClosed()) {
+            stateMachine.stopGenerating();
+            return;
+        }
         try {
-            DataManager dataManager = context.getDataManager();
-            int lastIncludeTerm = dataManager.getTermOfLog(lastIncludeIndex);
+            int lastIncludeTerm = lastLog.getTerm();
             snapshotBuilder.setBaseInfo(lastIncludeIndex, lastIncludeTerm, context.getNode().getSelfId());
             snapshotBuilder.append(snapshotData);
             dataManager.completeBuildingSnapshot(snapshotBuilder, lastIncludeTerm, lastIncludeIndex);

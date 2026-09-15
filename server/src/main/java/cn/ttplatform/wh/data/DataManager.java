@@ -5,6 +5,7 @@ import static cn.ttplatform.wh.data.FileConstant.METADATA_FILE_NAME;
 import cn.ttplatform.wh.GlobalContext;
 import cn.ttplatform.wh.config.ServerProperties;
 import cn.ttplatform.wh.data.index.AsyncLogIndexFile;
+import cn.ttplatform.wh.data.index.LogIndex;
 import cn.ttplatform.wh.data.index.LogIndexFileMetadataRegion;
 import cn.ttplatform.wh.data.index.LogIndexOperation;
 import cn.ttplatform.wh.data.index.SyncLogIndexFile;
@@ -32,6 +33,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 
 import lombok.Getter;
@@ -96,6 +98,8 @@ public class DataManager {
         String path = latestSnapshotFile.getPath();
         File latestLogFile = FileConstant.getMatchedLogFile(path);
         File latestLogIndexFile = FileConstant.getMatchedLogIndexFile(path);
+        normalizeLogMetadata(latestLogFile, latestLogIndexFile);
+        normalizeLogIndexMetadata(latestLogIndexFile);
         if (properties.isSynLogFlush()) {
             this.logOperation = new SyncLogFile(latestLogFile, byteBufferPool, logFileMetadataRegion);
             this.logIndexOperation = new SyncLogIndexFile(latestLogIndexFile, logIndexFileMetadataRegion, byteBufferPool,
@@ -125,6 +129,47 @@ public class DataManager {
         }
         logFileMetadataRegion.force();
         this.nextIndex = lastIndex + 1;
+    }
+
+    /**
+     * A crash can leave the physical log truncated after its metadata was
+     * written. Reset the derived fields and rebuild the index from the
+     * surviving complete log file rather than reading beyond its end.
+     */
+    private void normalizeLogMetadata(File logFile, File indexFile) {
+        long recordedSize = logFileMetadataRegion.getFileSize();
+        long physicalSize = logFile.isFile() ? logFile.length() : 0L;
+        if (recordedSize <= physicalSize) {
+            return;
+        }
+        logger.warn("log metadata size[{}] exceeds file[{}] size[{}], rebuild index",
+            recordedSize, logFile, physicalSize);
+        logFileMetadataRegion.recordFileSize(physicalSize);
+        logFileMetadataRegion.recordLastIndex(0);
+        logIndexFileMetadataRegion.clear();
+        logFileMetadataRegion.force();
+        logIndexFileMetadataRegion.force();
+    }
+
+    /**
+     * The metadata header is updated before a process can be killed, while a
+     * separate index file may still be missing or truncated. Do not let a
+     * stale logical size make the index reader seek past the physical file;
+     * clearing the index metadata causes the existing log to be scanned and
+     * the index to be rebuilt below.
+     */
+    private void normalizeLogIndexMetadata(File indexFile) {
+        long recordedSize = logIndexFileMetadataRegion.getFileSize();
+        long physicalSize = indexFile.isFile() ? indexFile.length() : 0L;
+        boolean invalidSize = recordedSize < 0
+            || recordedSize % LogIndex.BYTES != 0
+            || recordedSize > physicalSize;
+        if (invalidSize) {
+            logger.warn("log index metadata size[{}] is inconsistent with file[{}] size[{}], rebuild index",
+                recordedSize, indexFile, physicalSize);
+            logIndexFileMetadataRegion.clear();
+            logIndexFileMetadataRegion.force();
+        }
     }
 
     /**
@@ -178,6 +223,26 @@ public class DataManager {
         return nextIndex - 1;
     }
 
+    /**
+     * Discard the local bootstrap log before a singleton node joins a cluster.
+     *
+     * <p>Singleton mode writes a local no-op at startup. That entry belongs to
+     * the singleton history and must not prevent the first AppendEntries from
+     * the cluster leader from installing the leader's log at index one. This
+     * method is intentionally limited to a node without a snapshot; a snapshot
+     * contains state that cannot be discarded by truncating only the log.</p>
+     */
+    public void resetForClusterBootstrap() {
+        if (snapshot.getLastIncludeIndex() > 0) {
+            throw new IllegalStateException("cannot reuse a singleton node that already has a snapshot");
+        }
+        commitIndex = 0;
+        logFileMetadataRegion.recordCommitIndex(0);
+        logFileMetadataRegion.force();
+        removeAfter(0);
+        nextIndex = 1;
+    }
+
     public int getTermOfLastLog() {
         if (!logIndexOperation.isEmpty()) {
             return logIndexOperation.getLastLogMetaData().getTerm();
@@ -211,24 +276,67 @@ public class DataManager {
         return log.getIndex();
     }
 
-    public void pendingLogs(int index, List<Log> entries) {
-        removeAfter(index);
-        if (entries != null && !entries.isEmpty()) {
-            int expectedIndex = index + 1;
-            for (Log log : entries) {
-                if (log.getIndex() != expectedIndex) {
-                    throw new IncorrectLogIndexNumberException(
-                            "The index[" + log.getIndex() + "] number of the log is incorrect.");
-                }
-                expectedIndex++;
-            }
-            long[] offsets = logOperation.append(entries);
-            logIndexOperation.append(entries, offsets);
-            logFileMetadataRegion.recordLastIndex(entries.get(entries.size() - 1).getIndex());
-            logFileMetadataRegion.force();
-            nextIndex = entries.get(entries.size() - 1).getIndex() + 1;
-            logger.debug("update nextIndex[{}]", nextIndex);
+    /**
+     * Append the entries from an AppendEntries request.
+     *
+     * <p>The old implementation truncated the local suffix before checking
+     * whether the incoming entries were actually different.  That is unsafe
+     * for delayed/duplicated requests: a request whose {@code prevLogIndex}
+     * is in the past could remove a newer, already committed suffix.  Compare
+     * the entries first, retain an identical prefix, and only truncate when a
+     * real conflict is found.</p>
+     *
+     * @return {@code false} when the request conflicts with a committed entry
+     *         and therefore must be rejected by the follower
+     */
+    public boolean pendingLogs(int index, List<Log> entries) {
+        // A heartbeat has no entries and must not truncate the follower's
+        // suffix. A delayed or duplicated heartbeat may carry a prevLogIndex
+        // older than the follower's commitIndex.
+        if (entries == null || entries.isEmpty()) {
+            return true;
         }
+        int expectedIndex = index + 1;
+        for (Log log : entries) {
+            if (log.getIndex() != expectedIndex) {
+                throw new IncorrectLogIndexNumberException(
+                        "The index[" + log.getIndex() + "] number of the log is incorrect.");
+            }
+            expectedIndex++;
+        }
+
+        int firstConflictingPosition = -1;
+        for (int position = 0; position < entries.size(); position++) {
+            Log incoming = entries.get(position);
+            Log existing = getLog(incoming.getIndex());
+            if (existing == null || existing.getTerm() != incoming.getTerm()) {
+                firstConflictingPosition = position;
+                break;
+            }
+        }
+
+        // The entire request is already present.  Keep any local suffix and
+        // do not rewrite the log merely because prevLogIndex is old.
+        if (firstConflictingPosition < 0) {
+            return true;
+        }
+
+        Log firstConflictingLog = entries.get(firstConflictingPosition);
+        if (firstConflictingLog.getIndex() <= commitIndex) {
+            logger.warn("reject AppendEntries conflict at committed index[{}], commitIndex[{}]",
+                    firstConflictingLog.getIndex(), commitIndex);
+            return false;
+        }
+
+        removeAfter(firstConflictingLog.getIndex() - 1);
+        List<Log> suffix = entries.subList(firstConflictingPosition, entries.size());
+        long[] offsets = logOperation.append(suffix);
+        logIndexOperation.append(suffix, offsets);
+        logFileMetadataRegion.recordLastIndex(suffix.get(suffix.size() - 1).getIndex());
+        logFileMetadataRegion.force();
+        nextIndex = suffix.get(suffix.size() - 1).getIndex() + 1;
+        logger.debug("update nextIndex[{}]", nextIndex);
+        return true;
     }
 
     private void appendDurably(Log log) {
@@ -317,6 +425,13 @@ public class DataManager {
     }
 
     public Message createInstallSnapshotMessage(int term, long offset, int size) {
+        // There is no snapshot to install until the first compaction has
+        // completed.  Returning an InstallSnapshotMessage for the initial
+        // 0_0 snapshot would make a follower replace a valid state machine
+        // with an empty one.
+        if (snapshot.getLastIncludeIndex() <= 0) {
+            return null;
+        }
         return InstallSnapshotMessage.builder().term(term)
                 .offset(offset)
                 .lastIncludeIndex(snapshot.getLastIncludeIndex())
@@ -361,7 +476,27 @@ public class DataManager {
      * @return install result
      */
     public boolean installSnapshot(InstallSnapshotMessage message) {
+        if (message.getLastIncludeIndex() <= 0) {
+            logger.warn("ignore invalid snapshot with lastIncludeIndex[{}]", message.getLastIncludeIndex());
+            return false;
+        }
+        return installSnapshot(message, null);
+    }
+
+    /**
+     * Install one snapshot chunk and invoke {@code onComplete} after the
+     * generated log/snapshot files have been exchanged.  Snapshot exchange is
+     * deliberately asynchronous because it performs file I/O, but callers
+     * must not apply the snapshot before that exchange has completed: doing so
+     * reads the previous snapshot file and can advance {@code lastApplied}
+     * while clearing the state machine.
+     */
+    public boolean installSnapshot(InstallSnapshotMessage message, Runnable onComplete) {
         int lastIncludeIndex = message.getLastIncludeIndex();
+        if (lastIncludeIndex <= 0) {
+            logger.warn("ignore invalid snapshot with lastIncludeIndex[{}]", lastIncludeIndex);
+            return false;
+        }
         // if the lastIncludeIndex < oldGeneration.getLastIncludeIndex() means this message is an expired messages.
         // need to prevent repeated consumption of expired messages
         if (lastIncludeIndex <= snapshot.getLastIncludeIndex() && lastIncludeIndex != 0) {
@@ -382,7 +517,7 @@ public class DataManager {
         }
         snapshotBuilder.append(message.getChunk());
         if (message.isDone()) {
-            completeBuildingSnapshot(snapshotBuilder, lastIncludeTerm, lastIncludeIndex);
+            completeBuildingSnapshot(snapshotBuilder, lastIncludeTerm, lastIncludeIndex, onComplete);
             commitIndex = Math.max(commitIndex, lastIncludeIndex);
             logFileMetadataRegion.recordCommitIndex(commitIndex);
             logFileMetadataRegion.force();
@@ -391,16 +526,27 @@ public class DataManager {
     }
 
     public void completeBuildingSnapshot(SnapshotBuilder snapshotBuilder, int lastIncludeTerm, int lastIncludeIndex) {
-        context.getExecutor().execute(() -> {
-            snapshotBuilder.complete();
-            snapshot = new Snapshot(snapshotBuilder.getFile(), snapshotFileMetadataRegion, byteBufferPool);
-            File newLogFile = FileConstant.newLogFile(base, lastIncludeIndex, lastIncludeTerm);
-            File newLogIndexFile = FileConstant.newLogIndexFile(base, lastIncludeIndex, lastIncludeTerm);
-            long offset = logIndexOperation.getLogOffset(lastIncludeIndex + 1);
-            int oldLastIndex = getIndexOfLastLog();
-            int resultingLastIndex = offset == -1L ? lastIncludeIndex : oldLastIndex;
-            int resultingCommitIndex = Math.max(commitIndex, lastIncludeIndex);
+        completeBuildingSnapshot(snapshotBuilder, lastIncludeTerm, lastIncludeIndex, null);
+    }
+
+    private void completeBuildingSnapshot(SnapshotBuilder snapshotBuilder, int lastIncludeTerm,
+                                          int lastIncludeIndex, Runnable onComplete) {
+        if (context.isClosed()) {
+            context.getStateMachine().stopGenerating();
+            return;
+        }
+        try {
+            context.getExecutor().execute(() -> {
+            boolean completed = false;
             try {
+                snapshotBuilder.complete();
+                snapshot = new Snapshot(snapshotBuilder.getFile(), snapshotFileMetadataRegion, byteBufferPool);
+                File newLogFile = FileConstant.newLogFile(base, lastIncludeIndex, lastIncludeTerm);
+                File newLogIndexFile = FileConstant.newLogIndexFile(base, lastIncludeIndex, lastIncludeTerm);
+                long offset = logIndexOperation.getLogOffset(lastIncludeIndex + 1);
+                int oldLastIndex = getIndexOfLastLog();
+                int resultingLastIndex = offset == -1L ? lastIncludeIndex : oldLastIndex;
+                int resultingCommitIndex = Math.max(commitIndex, lastIncludeIndex);
                 LogOperation oldLogOperation = this.logOperation;
                 LogOperation newLogOperation;
                 LogIndexOperation oldLogIndexOperation = this.logIndexOperation;
@@ -440,10 +586,17 @@ public class DataManager {
                 if (!logOperation.isEmpty() && logIndexOperation.isEmpty()) {
                     rebuildIndexFile();
                 }
+                completed = true;
             } finally {
                 context.getStateMachine().stopGenerating();
+                if (completed && onComplete != null && !context.isClosed()) {
+                    onComplete.run();
+                }
             }
-        });
+            });
+        } catch (RejectedExecutionException e) {
+            context.getStateMachine().stopGenerating();
+        }
     }
 
     public Log getLog(int index) {

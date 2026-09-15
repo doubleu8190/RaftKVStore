@@ -91,11 +91,11 @@ public class Cluster {
     }
 
     public String getOldConfigStr() {
-        return endpointMap.toString();
+        return formatConfig(endpointMap.values());
     }
 
     public String getNewConfigStr() {
-        return newConfigMap.toString();
+        return formatConfig(newConfigMap.values());
     }
 
     public int getOldConfigSize() {
@@ -172,11 +172,49 @@ public class Cluster {
                 endpoints.add(endpoint);
             }
         });
-        int size = endpoints.size();
-        // After sorting from small to large according to the matchIndex, take
-        // the matchIndex of the left node of the middle node to be the new commitIndex
+        int quorumSize = endpointMap.size() / 2 + 1;
+        int localVotes = endpointMap.containsKey(selfId) ? 1 : 0;
+        int requiredFollowerVotes = quorumSize - localVotes;
+        if (requiredFollowerVotes <= 0) {
+            // GlobalContext caps this value at the local last-log index.
+            return Integer.MAX_VALUE;
+        }
+        if (requiredFollowerVotes > endpoints.size()) {
+            return 0;
+        }
+        // After sorting from small to large according to matchIndex, take the
+        // lowest matchIndex among the followers that complete the quorum. The
+        // followers with the largest matchIndex values are the ones that vote
+        // for the candidate commit index. For a three-node cluster the leader
+        // needs one follower, so this is the largest follower matchIndex, not
+        // the smallest one.
         Collections.sort(endpoints);
-        return endpoints.get(size >> 1).getMatchIndex();
+        return endpoints.get(endpoints.size() - requiredFollowerVotes).getMatchIndex();
+    }
+
+    /**
+     * Install the old side of a committed joint configuration.
+     *
+     * <p>A newly bootstrapped node initially knows only the leader and itself.
+     * Once it receives the joint configuration log, its old configuration must
+     * be replaced by the old set carried in that log; retaining the bootstrap
+     * pair would make quorum calculations and the next configuration incorrect.</p>
+     */
+    public void replaceOldConfig(Set<EndpointMetaData> metaData) {
+        Map<String, Endpoint> replacement = new HashMap<>();
+        if (metaData != null) {
+            metaData.forEach(endpointMetaData -> {
+                Endpoint endpoint = endpointMap.get(endpointMetaData.getNodeId());
+                if (endpoint == null) {
+                    endpoint = new Endpoint(endpointMetaData);
+                } else {
+                    endpoint.setMetaData(endpointMetaData);
+                }
+                replacement.put(endpointMetaData.getNodeId(), endpoint);
+            });
+        }
+        endpointMap.clear();
+        endpointMap.putAll(replacement);
     }
 
 
@@ -204,5 +242,12 @@ public class Cluster {
         return newConfigFactory.serialize(newConfig);
     }
 
-}
+    private String formatConfig(Collection<Endpoint> endpoints) {
+        return endpoints.stream()
+            .map(Endpoint::getMetaData)
+            .sorted((left, right) -> left.getNodeId().compareTo(right.getNodeId()))
+            .map(EndpointMetaData::toString)
+            .collect(Collectors.joining(" "));
+    }
 
+}

@@ -9,6 +9,7 @@ import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.nio.NioEventLoopGroup;
@@ -16,6 +17,8 @@ import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.channel.socket.nio.NioSocketChannel;
 
 import java.net.InetSocketAddress;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -28,13 +31,20 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 @Builder
 @AllArgsConstructor
-public class Connector {
+public class Connector implements NodeTransport {
 
     private final Bootstrap bootstrap;
     private final GlobalContext context;
     private final ChannelPool channelPool;
     private final NioEventLoopGroup boss;
     private final NioEventLoopGroup worker;
+    /**
+     * Connection attempts must not block the Raft core executor.  A failed
+     * endpoint can otherwise make a single replication round wait for the OS
+     * TCP timeout and prevent responses from healthy followers from being
+     * processed.
+     */
+    private final Map<String, ChannelFuture> pendingConnections = new ConcurrentHashMap<>();
 
     public Connector(GlobalContext context) {
         this.context = context;
@@ -73,11 +83,12 @@ public class Connector {
         if (channelCached) {
             channel = channelPool.getChannel(remoteId);
             if (channel != null) {
-                if (!channel.isOpen()) {
+                if (!channel.isOpen() || !channel.isActive()) {
                     // channel is closed, must be removed
                     channelPool.removeChannel(remoteId);
+                } else {
+                    return channel;
                 }
-                return channel;
             }
         }
         channel = connect(socketAddress);
@@ -95,28 +106,110 @@ public class Connector {
     public Channel connect(InetSocketAddress socketAddress) {
         try {
             return bootstrap.connect(socketAddress).sync().channel();
-        } catch (Exception e) {
-            log.error("failed to connect to {}.", socketAddress);
+        } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return null;
+            log.warn("connection to {} was interrupted", socketAddress);
+        } catch (Exception e) {
+            log.debug("failed to connect to {}", socketAddress, e);
         }
+        return null;
     }
 
     public void send(Message message, EndpointMetaData metaData) {
-        Channel channel = getConnection(metaData.getConnectorAddress(), metaData.getNodeId(), true);
+        if (message == null || metaData == null || context.isClosed()) {
+            return;
+        }
+
+        String remoteId = metaData.getNodeId();
+        Channel channel = getActiveCachedChannel(remoteId);
         if (channel != null) {
             channel.writeAndFlush(message);
             log.debug("encode a message[{}] to [{}]", message, channel);
+            return;
         }
+
+        // Establish the connection asynchronously.  All messages targeting
+        // the same endpoint attach to one in-flight attempt, preserving the
+        // ordering supplied by the event loop while keeping the core thread
+        // available for elections and follower responses.
+        ChannelFuture connection = pendingConnections.computeIfAbsent(remoteId,
+                id -> startConnection(metaData.getConnectorAddress(), id));
+        if (connection == null) {
+            return;
+        }
+        connection.addListener((ChannelFutureListener) future -> {
+            if (!future.isSuccess() || context.isClosed()) {
+                return;
+            }
+            Channel connected = future.channel();
+            connected.writeAndFlush(message);
+            log.debug("encode a message[{}] to [{}]", message, connected);
+        });
     }
 
     public void send(Command cmd, EndpointMetaData metaData) {
-        Channel channel = getConnection(metaData.getCommandAddress(), null, false);
-        if (channel != null) {
-            channel.writeAndFlush(cmd).addListener(future -> {
+        if (cmd == null || metaData == null || context.isClosed()) {
+            return;
+        }
+        // Commands such as SyncingCommand are one-shot messages.  They also
+        // use an asynchronous connect so an unavailable joining node cannot
+        // stall the leader's state-machine executor.
+        ChannelFuture connection;
+        try {
+            connection = bootstrap.connect(metaData.getCommandAddress());
+        } catch (RuntimeException e) {
+            log.debug("failed to start command connection to {}", metaData, e);
+            return;
+        }
+        connection.addListener((ChannelFutureListener) future -> {
+            if (!future.isSuccess() || context.isClosed()) {
+                return;
+            }
+            Channel channel = future.channel();
+            channel.writeAndFlush(cmd).addListener(writeFuture -> {
                 log.debug("encode a cmd[{}] to [{}]", cmd, channel);
                 channel.disconnect();
             });
+        });
+    }
+
+    private Channel getActiveCachedChannel(String remoteId) {
+        Channel channel = channelPool.getChannel(remoteId);
+        if (channel == null) {
+            return null;
         }
+        if (channel.isOpen() && channel.isActive()) {
+            return channel;
+        }
+        channelPool.removeChannel(remoteId);
+        return null;
+    }
+
+    private ChannelFuture startConnection(InetSocketAddress socketAddress, String remoteId) {
+        final ChannelFuture connection;
+        try {
+            connection = bootstrap.connect(socketAddress);
+        } catch (RuntimeException e) {
+            pendingConnections.remove(remoteId);
+            log.debug("failed to start connection to {}", socketAddress, e);
+            return null;
+        }
+        connection.addListener((ChannelFutureListener) future -> {
+            pendingConnections.remove(remoteId, connection);
+            if (!future.isSuccess() || context.isClosed()) {
+                if (!future.isSuccess()) {
+                    log.debug("failed to connect to {}", socketAddress, future.cause());
+                }
+                return;
+            }
+            Channel channel = future.channel();
+            channelPool.cacheChannel(remoteId, channel);
+            channel.closeFuture().addListener((ChannelFutureListener) closeFuture -> {
+                if (channelPool.getChannel(remoteId) == channel) {
+                    channelPool.removeChannel(remoteId);
+                }
+            });
+        });
+        return connection;
     }
 }

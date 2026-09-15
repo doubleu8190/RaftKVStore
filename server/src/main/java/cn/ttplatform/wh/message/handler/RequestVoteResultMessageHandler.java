@@ -40,6 +40,14 @@ public class RequestVoteResultMessageHandler extends AbstractDistributableHandle
             log.debug("term[{}] > currentTerm[{}], become follower.", term, currentTerm);
             return;
         }
+        // Delayed vote replies from an earlier election must not mutate the
+        // current candidate.  In particular, feeding their older term back
+        // into changeToCandidate would roll persistent term state backwards
+        // and can create two leaders in one term after a transient failure.
+        if (term < currentTerm) {
+            log.debug("term[{}] < currentTerm[{}], ignore stale vote result.", term, currentTerm);
+            return;
+        }
         if (node.isCandidate() && voted) {
             Candidate candidate = (Candidate) node.getRole();
             if (checkVoteCounts(message, candidate)) {

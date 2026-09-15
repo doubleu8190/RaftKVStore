@@ -28,6 +28,7 @@ import cn.ttplatform.wh.data.log.LogFactory;
 import cn.ttplatform.wh.data.snapshot.GenerateSnapshotTask;
 import cn.ttplatform.wh.group.Cluster;
 import cn.ttplatform.wh.group.Connector;
+import cn.ttplatform.wh.group.NodeTransport;
 import cn.ttplatform.wh.group.Endpoint;
 import cn.ttplatform.wh.group.EndpointMetaData;
 import cn.ttplatform.wh.group.NewConfig;
@@ -58,6 +59,7 @@ import cn.ttplatform.wh.message.serializer.PreVoteResultMessageSerializer;
 import cn.ttplatform.wh.message.serializer.RequestVoteMessageSerializer;
 import cn.ttplatform.wh.message.serializer.RequestVoteResultMessageSerializer;
 import cn.ttplatform.wh.message.serializer.SyncingMessageSerializer;
+import cn.ttplatform.wh.role.Follower;
 import cn.ttplatform.wh.scheduler.Scheduler;
 import cn.ttplatform.wh.scheduler.SingleThreadScheduler;
 import cn.ttplatform.wh.support.ChannelPool;
@@ -73,9 +75,9 @@ import io.netty.channel.ChannelFuture;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.protostuff.LinkedBuffer;
 
-import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -86,6 +88,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -127,11 +130,12 @@ public class GlobalContext {
     private Node node;
     private Scheduler scheduler;
     private Cluster cluster;
-    private Connector connector;
+    private NodeTransport connector;
     private ClusterChangeCommand clusterChangeCommand;
     private volatile boolean logReplicationScheduled;
     private ScheduledFuture<?> logReplicationScheduledFuture;
     private boolean clusterEnabled;
+    private volatile boolean closed;
 
     public GlobalContext(Node node) {
         this.node = node;
@@ -175,8 +179,9 @@ public class GlobalContext {
         if (!clusterEnabled) {
             clusterEnabled = true;
             logger.info("enable cluster component...");
-            this.connector = new Connector(this);
-            this.connector.listen(new InetSocketAddress(properties.getConnectorHost(), properties.getConnectorPort()));
+            Connector connector = new Connector(this);
+            connector.listen(new InetSocketAddress(properties.getConnectorHost(), properties.getConnectorPort()));
+            this.connector = connector;
             this.scheduler = new SingleThreadScheduler(properties, executor);
             this.cluster = new Cluster(this);
         }
@@ -266,8 +271,15 @@ public class GlobalContext {
     }
 
     public ScheduledFuture<?> logReplicationTask(boolean newThreadExec) {
+        if (closed || scheduler == null) {
+            return null;
+        }
         if (newThreadExec) {
-            return scheduler.scheduleLogReplicationTask(this::doLogReplication);
+            try {
+                return scheduler.scheduleLogReplicationTask(this::doLogReplication);
+            } catch (RejectedExecutionException e) {
+                return null;
+            }
         }
         doLogReplication();
         return null;
@@ -283,20 +295,25 @@ public class GlobalContext {
      * when it fires.
      */
     public void scheduleLogReplicationCoalescing() {
-        if (logReplicationScheduled) {
+        if (closed || scheduler == null || logReplicationScheduled) {
             return;
         }
         synchronized (this) {
-            if (logReplicationScheduled) {
+            if (closed || scheduler == null || logReplicationScheduled) {
                 return;
             }
             logReplicationScheduled = true;
-            logReplicationScheduledFuture = scheduler.scheduleOnce(() -> {
+            try {
+                logReplicationScheduledFuture = scheduler.scheduleOnce(() -> {
+                    logReplicationScheduled = false;
+                    if (!closed && node.isLeader()) {
+                        doLogReplication();
+                    }
+                }, properties.getLogReplicationCoalesceInterval());
+            } catch (RejectedExecutionException e) {
                 logReplicationScheduled = false;
-                if (node.isLeader()) {
-                    doLogReplication();
-                }
-            }, properties.getLogReplicationCoalesceInterval());
+                logReplicationScheduledFuture = null;
+            }
         }
     }
 
@@ -326,6 +343,14 @@ public class GlobalContext {
             message = dataManager
                     .createInstallSnapshotMessage(currentTerm, endpoint.getSnapshotOffset(), properties.getMaxTransferSize());
         }
+        if (message == null) {
+            // The leader may be compacting its first log while a follower is
+            // catching up.  There is no valid snapshot to send yet; retry on
+            // the next replication round instead of sending null (or an
+            // empty 0_0 snapshot).
+            endpoint.setReplicating(false);
+            return;
+        }
         sendMessage(message, endpoint);
         endpoint.setReplicating(true);
         endpoint.setLastHeartBeat(System.currentTimeMillis());
@@ -336,10 +361,27 @@ public class GlobalContext {
     }
 
     public void sendMessage(Message message, String nodeId) {
-        sendMessage(message, cluster.find(nodeId));
+        if (cluster == null) {
+            logger.warn("cannot send message[{}] before cluster is initialized", message);
+            return;
+        }
+        Endpoint endpoint = cluster.find(nodeId);
+        if (endpoint == null) {
+            // Configuration changes and delayed election packets can race. A
+            // response for a node that is no longer in the active config must
+            // be discarded rather than taking down the core executor with an
+            // NPE.
+            logger.warn("cannot send message[{}] to unknown node[{}]", message, nodeId);
+            return;
+        }
+        sendMessage(message, endpoint);
     }
 
     public void sendMessage(Message message, Endpoint endpoint) {
+        if (message == null || endpoint == null || connector == null) {
+            logger.warn("cannot send message[{}], endpoint or connector is unavailable", message);
+            return;
+        }
         message.setSourceId(node.getSelfId());
         connector.send(message, endpoint.getMetaData());
     }
@@ -429,27 +471,65 @@ public class GlobalContext {
     public void applyLogs(List<Log> logs) {
         Optional.ofNullable(logs).orElse(Collections.emptyList()).forEach(logEntry -> {
             if (node.getMode() == RunMode.CLUSTER) {
-                if (logEntry.getType() == Log.OLD_NEW && node.isLeader()) {
-                    // At this point, the leader has persisted the Coldnew log to the disk
-                    // file, and then needs to send a Cnew log and then enter the NEW phase
+                if (logEntry.getType() == Log.OLD_NEW) {
+                    // Install the committed joint configuration without
+                    // appending another OLD_NEW log. A leader that reaches this
+                    // branch is recovering a committed C_old,new entry (for
+                    // example after a leader change) and must continue with
+                    // C_new; followers simply adopt the joint configuration.
                     logger.info("OLD_NEW log had been committed");
-                    enterNewPhase();
-                } else if (logEntry.getType() == Log.OLD_NEW) {
-                    // Followers must install the joint configuration only when
-                    // the configuration entry is committed, not when received.
-                    applyOldNewConfig(logEntry.getCommand());
+                    installOldNewConfig(logEntry.getCommand());
+                    if (currentPhase() == Phase.STABLE || currentPhase() == Phase.SYNCING) {
+                        cluster.setPhase(Phase.OLD_NEW);
+                    }
+                    if (node.isLeader()) {
+                        enterNewPhase();
+                    }
                 } else if (logEntry.getType() == Log.NEW) {
                     // At this point, Cnew Log had been committed, then enter STABLE phase, if the node
                     // is not exist in new config, the then node will go offline.
                     logger.info("NEW log had been committed");
                     if (!node.isLeader()) {
-                        applyNewConfig(logEntry.getCommand());
+                        installNewConfig(logEntry.getCommand());
+                        // A recovering/joining node can have missed the
+                        // in-memory OLD_NEW transition even though NEW is now
+                        // committed. NEW is authoritative, so install the
+                        // phase explicitly before exchanging configurations.
+                        if (currentPhase() != Phase.NEW) {
+                            cluster.setPhase(Phase.NEW);
+                        }
                     }
                     enterStablePhase();
                 }
             }
             applyLog(logEntry);
         });
+    }
+
+    /** True when the committed log at {@code index} has the expected type. */
+    public boolean isCommittedLogType(int index, int type) {
+        if (index <= 0 || index > dataManager.getCommitIndex()) {
+            return false;
+        }
+        Log log = dataManager.getLog(index);
+        return log != null && log.getType() == type;
+    }
+
+    /**
+     * Check the committed prefix for a configuration entry. A leader may have
+     * committed subsequent data or a no-op after C_old,new, so checking only
+     * the entry at commitIndex is insufficient when it resumes a transition.
+     */
+    public boolean hasCommittedLogType(int type) {
+        int firstIndex = dataManager.getLastIncludeIndex() + 1;
+        int lastIndex = dataManager.getCommitIndex();
+        for (int index = firstIndex; index <= lastIndex; index++) {
+            Log log = dataManager.getLog(index);
+            if (log != null && log.getType() == type) {
+                return true;
+            }
+        }
+        return false;
     }
     /**
      * Calculate the new commitIndex based on the current phase of the cluster: 1. If the cluster is in the STABLE phase, only the
@@ -464,13 +544,15 @@ public class GlobalContext {
         if (phase == Phase.OLD_NEW) {
             int oldConfigCommitIndex =
                     cluster.getOldConfigSize() <= 1 ? dataManager.getNextIndex() - 1 : cluster.getNewCommitIndexFromOldConfig();
-            int newConfigCommitIndex = cluster.getNewCommitIndexFromNewConfig();
+            int newConfigCommitIndex = Math.min(dataManager.getNextIndex() - 1,
+                    cluster.getNewCommitIndexFromNewConfig());
             logger.debug("oldConfigCommitIndex is {}.", oldConfigCommitIndex);
             logger.debug("newConfigCommitIndex is {}.", newConfigCommitIndex);
             return Math.min(oldConfigCommitIndex, newConfigCommitIndex);
         }
         if (phase == Phase.NEW) {
-            int newConfigCommitIndex = cluster.getNewCommitIndexFromNewConfig();
+            int newConfigCommitIndex = Math.min(dataManager.getNextIndex() - 1,
+                    cluster.getNewCommitIndexFromNewConfig());
             logger.debug("newConfigCommitIndex is {}.", newConfigCommitIndex);
             return newConfigCommitIndex;
         }
@@ -553,8 +635,12 @@ public class GlobalContext {
             return;
         }
         if (node.isLeader()) {
-            pendingLog(Log.OLD_NEW, cluster.getOldNewConfigBytes());
-            logger.info("pending OLD_NEW log");
+            if (!hasConfigurationLogAfter(Log.OLD_NEW, findLastLogIndex(Log.NEW))) {
+                pendingLog(Log.OLD_NEW, cluster.getOldNewConfigBytes());
+                logger.info("pending OLD_NEW log");
+            } else {
+                logger.info("OLD_NEW log is already pending, do not append a duplicate");
+            }
         }
         cluster.setPhase(Phase.OLD_NEW);
         logger.info("enter OLD_NEW phase");
@@ -575,8 +661,13 @@ public class GlobalContext {
         }
         cluster.setPhase(Phase.NEW);
         if (node.isLeader()) {
-            logger.info("pending NEW log");
-            pendingLog(Log.NEW, cluster.getNewConfigBytes());
+            int oldNewIndex = findLastLogIndex(Log.OLD_NEW);
+            if (!hasConfigurationLogAfter(Log.NEW, oldNewIndex)) {
+                logger.info("pending NEW log");
+                pendingLog(Log.NEW, cluster.getNewConfigBytes());
+            } else {
+                logger.info("NEW log is already pending, do not append a duplicate");
+            }
         }
         logger.info("enter NEW phase.");
     }
@@ -602,19 +693,58 @@ public class GlobalContext {
     }
 
     public void applyOldNewConfig(byte[] config) {
-        OldNewConfig oldNewConfig = cluster.createOldNewConfig(config);
-        updateNewConfig(oldNewConfig.getNewConfigs());
+        installOldNewConfig(config);
         enterOldNewPhase();
     }
 
+    /**
+     * Install a committed joint configuration without appending another
+     * OLD_NEW log. Used while replaying the durable committed prefix.
+     */
+    public void installOldNewConfig(byte[] config) {
+        OldNewConfig oldNewConfig = cluster.createOldNewConfig(config);
+        cluster.replaceOldConfig(oldNewConfig.getOldConfigs());
+        updateNewConfig(oldNewConfig.getNewConfigs());
+    }
+
     public void applyNewConfig(byte[] config) {
+        installNewConfig(config);
+        enterNewPhase();
+    }
+
+    /**
+     * Install a committed NEW configuration without appending another NEW log.
+     */
+    public void installNewConfig(byte[] config) {
         NewConfig newConfig = cluster.createNewConfig(config);
         Map<String, Endpoint> newConfigMap = new HashMap<>();
         newConfig.getNewConfigs()
                 .forEach(endpointMetaData -> newConfigMap.put(endpointMetaData.getNodeId(), new Endpoint(endpointMetaData)));
         cluster.setNewConfigMap(newConfigMap);
         logger.debug("apply new config, newConfigMap is {}", newConfigMap);
-        enterNewPhase();
+    }
+
+    private int findLastLogIndex(int type) {
+        int lastIndex = dataManager.getIndexOfLastLog();
+        for (int index = lastIndex; index > dataManager.getLastIncludeIndex(); index--) {
+            Log log = dataManager.getLog(index);
+            if (log != null && log.getType() == type) {
+                return index;
+            }
+        }
+        return 0;
+    }
+
+    private boolean hasConfigurationLogAfter(int type, int index) {
+        int lastIndex = dataManager.getIndexOfLastLog();
+        for (int candidate = Math.max(index + 1, dataManager.getLastIncludeIndex() + 1);
+             candidate <= lastIndex; candidate++) {
+            Log log = dataManager.getLog(candidate);
+            if (log != null && log.getType() == type) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public boolean updateNewConfig(Set<EndpointMetaData> metaData) {
@@ -648,6 +778,7 @@ public class GlobalContext {
         } else {
             logger.debug("log[{}] can not be applied, skip.", log);
         }
+        replyGetResult(log.getIndex());
         stateMachine.setApplied(log.getIndex());
     }
 
@@ -697,9 +828,13 @@ public class GlobalContext {
 
     public void replyGetClusterInfoResult(String requestId) {
         RunMode mode = node.getMode();
+        String leaderId = node.isLeader() ? node.getSelfId() : null;
+        if (!node.isLeader() && node.isFollower()) {
+            leaderId = ((Follower) node.getRole()).getLeaderId();
+        }
         GetClusterInfoResultCommand respCommand = GetClusterInfoResultCommand.builder()
                 .id(requestId)
-                .leader(node.getSelfId())
+                .leader(leaderId)
                 .mode(mode.toString())
                 .size(stateMachine.getPairs())
                 .build();
@@ -744,13 +879,45 @@ public class GlobalContext {
     }
 
     public void close() {
-        subTaskExecutor.shutdownNow();
-        dataManager.close();
-        if (executor != null) {
-            executor.shutdown();
+        if (closed) {
+            return;
+        }
+        closed = true;
+        logReplicationScheduled = false;
+        if (logReplicationScheduledFuture != null) {
+            logReplicationScheduledFuture.cancel(false);
         }
         if (scheduler != null) {
             scheduler.close();
+        }
+        channelPool.close();
+        // Let in-flight snapshot/file tasks finish before closing their
+        // channels.  Interrupting FileChannel.force() during teardown causes
+        // noisy ClosedByInterruptException and can leave metadata half-swapped.
+        subTaskExecutor.shutdown();
+        executor.shutdown();
+        awaitTermination(subTaskExecutor);
+        awaitTermination(executor);
+        if (!subTaskExecutor.isTerminated()) {
+            subTaskExecutor.shutdownNow();
+        }
+        if (!executor.isTerminated()) {
+            executor.shutdownNow();
+        }
+        if (boss != null) {
+            boss.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly();
+        }
+        if (worker != null) {
+            worker.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly();
+        }
+        dataManager.close();
+    }
+
+    private void awaitTermination(ThreadPoolExecutor pool) {
+        try {
+            pool.awaitTermination(1, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 

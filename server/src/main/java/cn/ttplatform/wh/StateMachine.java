@@ -64,6 +64,16 @@ public class StateMachine {
         return applied;
     }
 
+    /** Clear state created while a node was running as a standalone bootstrap. */
+    public void resetForClusterBootstrap() {
+        synchronized (tempBuffer) {
+            data.clear();
+            tempBuffer.clear();
+            generating = false;
+            applied = 0;
+        }
+    }
+
     public void setApplied(int applied) {
         if (applied <= this.applied) {
             return;

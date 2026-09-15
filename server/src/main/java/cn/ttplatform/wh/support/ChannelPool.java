@@ -47,4 +47,9 @@ public class ChannelPool {
         return null;
     }
 
+    public void close() {
+        channelMap.values().forEach(Channel::close);
+        channelMap.clear();
+    }
+
 }

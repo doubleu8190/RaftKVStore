@@ -11,11 +11,32 @@
 
     <artifactId>server</artifactId>
 
+    <properties>
+        <maven.compiler.source>21</maven.compiler.source>
+        <maven.compiler.target>21</maven.compiler.target>
+    </properties>
+
     <dependencies>
         <dependency>
             <artifactId>core</artifactId>
             <groupId>cn.ttplatform.wh</groupId>
             <version>1.0</version>
+        </dependency>
+        <dependency>
+            <groupId>cn.ttplatform.wh</groupId>
+            <artifactId>client</artifactId>
+            <version>1.0</version>
+        </dependency>
+        <dependency>
+            <groupId>junit</groupId>
+            <artifactId>junit</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.hamcrest</groupId>
+            <artifactId>hamcrest</artifactId>
+            <version>2.2</version>
+            <scope>test</scope>
         </dependency>
     </dependencies>
 
@@ -46,11 +67,47 @@
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-compiler-plugin</artifactId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>3.5.4</version>
                 <configuration>
-                    <source>10</source>
-                    <target>10</target>
+                    <systemPropertyVariables>
+                        <ENV_DEBUG_LOG_PATH>${project.build.directory}/failtest-logs/debug.log</ENV_DEBUG_LOG_PATH>
+                        <ENV_INFO_LOG_PATH>${project.build.directory}/failtest-logs/info.log</ENV_INFO_LOG_PATH>
+                        <ENV_WARN_LOG_PATH>${project.build.directory}/failtest-logs/warn.log</ENV_WARN_LOG_PATH>
+                        <ENV_ERROR_LOG_PATH>${project.build.directory}/failtest-logs/error.log</ENV_ERROR_LOG_PATH>
+                    </systemPropertyVariables>
+                    <forkedProcessTimeoutInSeconds>600</forkedProcessTimeoutInSeconds>
+                    <includes>
+                        <include>**/*Test.java</include>
+                    </includes>
+                    <excludes>
+                        <exclude>**/*IT.java</exclude>
+                    </excludes>
                 </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-failsafe-plugin</artifactId>
+                <version>3.5.4</version>
+                <configuration>
+                    <systemPropertyVariables>
+                        <ENV_DEBUG_LOG_PATH>${project.build.directory}/failtest-logs/debug.log</ENV_DEBUG_LOG_PATH>
+                        <ENV_INFO_LOG_PATH>${project.build.directory}/failtest-logs/info.log</ENV_INFO_LOG_PATH>
+                        <ENV_WARN_LOG_PATH>${project.build.directory}/failtest-logs/warn.log</ENV_WARN_LOG_PATH>
+                        <ENV_ERROR_LOG_PATH>${project.build.directory}/failtest-logs/error.log</ENV_ERROR_LOG_PATH>
+                    </systemPropertyVariables>
+                    <includes>
+                        <include>**/*IT.java</include>
+                    </includes>
+                </configuration>
+                <executions>
+                    <execution>
+                        <goals>
+                            <goal>integration-test</goal>
+                            <goal>verify</goal>
+                        </goals>
+                    </execution>
+                </executions>
             </plugin>
         </plugins>
     </build>

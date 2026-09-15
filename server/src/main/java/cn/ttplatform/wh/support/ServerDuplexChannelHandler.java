@@ -3,6 +3,7 @@ package cn.ttplatform.wh.support;
 import cn.ttplatform.wh.GlobalContext;
 import cn.ttplatform.wh.Node;
 import cn.ttplatform.wh.cmd.Command;
+import cn.ttplatform.wh.constant.DistributableType;
 import cn.ttplatform.wh.cmd.RedirectCommand;
 import cn.ttplatform.wh.config.ServerProperties;
 import cn.ttplatform.wh.role.Follower;
@@ -66,6 +67,12 @@ public class ServerDuplexChannelHandler extends AbstractDuplexChannelHandler {
 
     private boolean canHandler(Command command, ChannelHandlerContext ctx) {
         Node node = context.getNode();
+        // Cluster-info is a routing diagnostic: any live node can answer it
+        // locally.  Redirecting it would make follower queries depend on the
+        // very leader liveness that the caller is trying to observe.
+        if (command.getType() == DistributableType.GET_CLUSTER_INFO_COMMAND) {
+            return true;
+        }
         if (!node.isLeader()) {
             String leaderId = null;
             if (node.isFollower()) {
@@ -73,8 +80,15 @@ public class ServerDuplexChannelHandler extends AbstractDuplexChannelHandler {
                 leaderId = role.getLeaderId();
             }
             log.info("current role is not a leader, redirect request to node[id={}]", leaderId);
-            ctx.channel().writeAndFlush(RedirectCommand.builder().id(command.getId()).leader(leaderId)
-                    .endpointMetaData(context.getCluster().getAllEndpointMetaData().toString()).build());
+            RedirectCommand redirect = RedirectCommand.builder().id(command.getId()).leader(leaderId)
+                .endpointMetaData(context.getCluster().getAllEndpointMetaData().toString()).build();
+            Channel redirectChannel = ctx.channel();
+            redirectChannel.writeAndFlush(redirect)
+                .addListener(future -> {
+                    if (!future.isSuccess()) {
+                        log.warn("failed to send redirect command", future.cause());
+                    }
+                });
             return false;
         }
         return true;

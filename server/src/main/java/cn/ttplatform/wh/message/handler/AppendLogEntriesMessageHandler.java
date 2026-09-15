@@ -72,7 +72,13 @@ public class AppendLogEntriesMessageHandler extends AbstractDistributableHandler
         }
         if (checkIndexAndTermIfMatched) {
             log.debug("checkIndexAndTerm Matched");
-            dataManager.pendingLogs(preLogIndex, message.getLogs());
+            if (!dataManager.pendingLogs(preLogIndex, message.getLogs())) {
+                // A stale leader may carry a different entry at an index that
+                // is already committed locally.  Never overwrite committed
+                // state; report the conflict so the sender can discard the
+                // stale replication state.
+                return new AppendLogEntriesResultMessage(term, message.getLastIndex(), false);
+            }
             int indexOfLastNewEntry = message.getLastIndex();
             int newCommitIndex = Math.min(indexOfLastNewEntry, message.getLeaderCommitIndex());
             if (context.canAdvanceCommitIndex(newCommitIndex, term)){
