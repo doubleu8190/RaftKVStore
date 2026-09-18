@@ -7,6 +7,7 @@ import cn.ttplatform.wh.support.Pool;
 import io.netty.buffer.ByteBuf;
 import io.protostuff.*;
 import io.protostuff.runtime.RuntimeSchema;
+import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 
 import java.io.IOException;
@@ -24,7 +25,9 @@ public class StateMachine {
     private Map<String, String> data = new HashMap<>(512);
     private final Map<String, String> tempBuffer = new HashMap<>(128);
     private final DataSerializer dataFactory;
+    @Getter
     private volatile boolean generating;
+    @Getter
     private volatile int applied;
 
     public StateMachine(GlobalContext context) {
@@ -58,10 +61,6 @@ public class StateMachine {
 
     public int getPairs() {
         return data.size();
-    }
-
-    public int getApplied() {
-        return applied;
     }
 
     /** Clear state created while a node was running as a standalone bootstrap. */

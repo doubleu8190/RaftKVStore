@@ -39,6 +39,11 @@ public class LogIndexFileMetadataRegion {
         }
     }
 
+    public void copyFrom(LogIndexFileMetadataRegion source) {
+        recordFileSize(source.getFileSize());
+        force();
+    }
+
     public void force() {
         region.force();
     }

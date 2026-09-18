@@ -19,6 +19,7 @@ import cn.ttplatform.wh.data.snapshot.SnapshotBuilder;
 import cn.ttplatform.wh.data.snapshot.SnapshotFileMetadataRegion;
 import cn.ttplatform.wh.data.support.Bits;
 import cn.ttplatform.wh.exception.IncorrectLogIndexNumberException;
+import cn.ttplatform.wh.exception.OperateFileException;
 import cn.ttplatform.wh.group.Endpoint;
 import cn.ttplatform.wh.message.AppendLogEntriesMessage;
 import cn.ttplatform.wh.message.InstallSnapshotMessage;
@@ -27,7 +28,11 @@ import cn.ttplatform.wh.support.Message;
 import cn.ttplatform.wh.support.Pool;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -63,10 +68,14 @@ public class DataManager {
     private Snapshot snapshot;
     @Getter
     private final SnapshotFileMetadataRegion snapshotFileMetadataRegion;
+    private final SnapshotFileMetadataRegion previousSnapshotFileMetadataRegion;
 
     private final SnapshotBuilder snapshotBuilder;
     @Getter
     private final SnapshotFileMetadataRegion generatingSnapshotFileMetadataRegion;
+    @Getter
+    private volatile boolean snapshotInstallationInProgress;
+    private volatile boolean snapshotInstallationCompleting;
 
     private LogIndexOperation logIndexOperation;
     private final LogIndexFileMetadataRegion logIndexFileMetadataRegion;
@@ -89,10 +98,16 @@ public class DataManager {
         this.generatingLogFileMetadataRegion = FileConstant.getGeneratingLogFileMetadataRegion(metaFile);
         this.snapshotFileMetadataRegion = FileConstant.getSnapshotFileMetadataRegion(metaFile);
         this.generatingSnapshotFileMetadataRegion = FileConstant.getGeneratingSnapshotFileMetadataRegion(metaFile);
+        this.previousSnapshotFileMetadataRegion = FileConstant.getPreviousSnapshotFileMetadataRegion(metaFile);
         this.logIndexFileMetadataRegion = FileConstant.getLogIndexFileMetadataRegion(metaFile);
         this.generatingLogIndexFileMetadataRegion = FileConstant.getGeneratingLogIndexFileMetadataRegion(metaFile);
 
-        File latestSnapshotFile = FileConstant.getLatestSnapshotFile(base);
+        recoverSnapshotMetadataCommit();
+        recoverCommittedSnapshotMetadata();
+
+        File latestSnapshotFile = FileConstant.getSnapshotFile(base,
+                snapshotFileMetadataRegion.getLastIncludeIndex(), snapshotFileMetadataRegion.getLastIncludeTerm());
+        normalizeSnapshotMetadata(latestSnapshotFile);
         this.snapshot = new Snapshot(latestSnapshotFile, snapshotFileMetadataRegion, byteBufferPool);
 
         String path = latestSnapshotFile.getPath();
@@ -132,6 +147,87 @@ public class DataManager {
     }
 
     /**
+     * The formal snapshot header is the transaction commit point. If it
+     * matches the generating snapshot header, a crash happened after the new
+     * files became committed but before all derived log headers were copied.
+     */
+    private void recoverCommittedSnapshotMetadata() {
+        boolean committedGeneration = snapshotFileMetadataRegion.getLastIncludeIndex()
+                == generatingSnapshotFileMetadataRegion.getLastIncludeIndex()
+                && snapshotFileMetadataRegion.getLastIncludeTerm()
+                == generatingSnapshotFileMetadataRegion.getLastIncludeTerm()
+                && snapshotFileMetadataRegion.getFileSize()
+                == generatingSnapshotFileMetadataRegion.getFileSize()
+                && snapshotFileMetadataRegion.getLastIncludeIndex() > 0;
+        if (!committedGeneration) {
+            return;
+        }
+        int lastIncludeIndex = snapshotFileMetadataRegion.getLastIncludeIndex();
+        int lastIncludeTerm = snapshotFileMetadataRegion.getLastIncludeTerm();
+        recoverCommittedSnapshotFiles(lastIncludeIndex, lastIncludeTerm);
+        logger.warn("recover log metadata for committed snapshot[index={}, term={}]",
+                lastIncludeIndex, lastIncludeTerm);
+        logFileMetadataRegion.copyFrom(generatingLogFileMetadataRegion);
+        logIndexFileMetadataRegion.copyFrom(generatingLogIndexFileMetadataRegion);
+        clearGeneratingMetadata();
+    }
+
+    /**
+     * A negative size in the previous-snapshot region marks an in-progress
+     * replacement. It preserves the old descriptor until the new formal
+     * descriptor is fully durable, so a partially written mmap header never
+     * becomes the recovery target.
+     */
+    private void recoverSnapshotMetadataCommit() {
+        long encodedPreviousSize = previousSnapshotFileMetadataRegion.getFileSize();
+        if (encodedPreviousSize >= 0) {
+            return;
+        }
+        boolean newDescriptorCommitted = snapshotFileMetadataRegion.getLastIncludeIndex()
+                == generatingSnapshotFileMetadataRegion.getLastIncludeIndex()
+                && snapshotFileMetadataRegion.getLastIncludeTerm()
+                == generatingSnapshotFileMetadataRegion.getLastIncludeTerm()
+                && snapshotFileMetadataRegion.getFileSize()
+                == generatingSnapshotFileMetadataRegion.getFileSize();
+        if (!newDescriptorCommitted) {
+            long previousSize = -encodedPreviousSize - 1;
+            snapshotFileMetadataRegion.recordLastIncludeIndex(previousSnapshotFileMetadataRegion.getLastIncludeIndex());
+            snapshotFileMetadataRegion.recordLastIncludeTerm(previousSnapshotFileMetadataRegion.getLastIncludeTerm());
+            snapshotFileMetadataRegion.recordFileSize(previousSize);
+            snapshotFileMetadataRegion.force();
+        }
+        previousSnapshotFileMetadataRegion.clear();
+        previousSnapshotFileMetadataRegion.force();
+    }
+
+    private void recoverCommittedSnapshotFiles(int lastIncludeIndex, int lastIncludeTerm) {
+        try {
+            recoverCommittedFile(FileConstant.newSnapshotFile(base, lastIncludeIndex, lastIncludeTerm),
+                    FileConstant.getSnapshotFile(base, lastIncludeIndex, lastIncludeTerm),
+                    snapshotFileMetadataRegion.getFileSize());
+            recoverCommittedFile(FileConstant.newLogFile(base, lastIncludeIndex, lastIncludeTerm),
+                    FileConstant.getLogFile(base, lastIncludeIndex, lastIncludeTerm),
+                    generatingLogFileMetadataRegion.getFileSize());
+            recoverCommittedFile(FileConstant.newLogIndexFile(base, lastIncludeIndex, lastIncludeTerm),
+                    FileConstant.getLogIndexFile(base, lastIncludeIndex, lastIncludeTerm),
+                    generatingLogIndexFileMetadataRegion.getFileSize());
+        } catch (IOException e) {
+            throw new OperateFileException("failed to recover committed snapshot files.", e);
+        }
+    }
+
+    private void recoverCommittedFile(File generatingFile, File formalFile, long expectedSize) throws IOException {
+        if (generatingFile.isFile()) {
+            promoteFile(generatingFile, formalFile);
+        }
+        if (expectedSize > 0 && (!formalFile.isFile() || formalFile.length() < expectedSize)) {
+            throw new OperateFileException(String.format(
+                    "committed file[%s] is missing or truncated, expected size[%d].",
+                    formalFile, expectedSize));
+        }
+    }
+
+    /**
      * A crash can leave the physical log truncated after its metadata was
      * written. Reset the derived fields and rebuild the index from the
      * surviving complete log file rather than reading beyond its end.
@@ -149,6 +245,34 @@ public class DataManager {
         logIndexFileMetadataRegion.clear();
         logFileMetadataRegion.force();
         logIndexFileMetadataRegion.force();
+    }
+
+    /**
+     * The formal snapshot metadata is the commit record for a snapshot.  A
+     * newer file can be left behind by a crash while a snapshot is being
+     * generated or installed, so directory order must never be used to choose
+     * the file during recovery.
+     */
+    private void normalizeSnapshotMetadata(File snapshotFile) {
+        long recordedSize = snapshotFileMetadataRegion.getFileSize();
+        int lastIncludeIndex = snapshotFileMetadataRegion.getLastIncludeIndex();
+        int lastIncludeTerm = snapshotFileMetadataRegion.getLastIncludeTerm();
+        if (recordedSize < 0 || lastIncludeIndex < 0 || lastIncludeTerm < 0
+                || (lastIncludeIndex == 0 && (lastIncludeTerm != 0 || recordedSize != 0))) {
+            throw new OperateFileException(String.format(
+                    "invalid snapshot metadata[size=%d,lastIncludeIndex=%d,lastIncludeTerm=%d].",
+                    recordedSize, lastIncludeIndex, lastIncludeTerm));
+        }
+        if (lastIncludeIndex > 0 && !snapshotFile.isFile()) {
+            throw new OperateFileException(String.format(
+                    "committed snapshot file[%s] is missing.", snapshotFile));
+        }
+        long physicalSize = snapshotFile.isFile() ? snapshotFile.length() : 0L;
+        if (recordedSize > physicalSize) {
+            throw new OperateFileException(String.format(
+                    "snapshot metadata size[%d] exceeds file[%s] size[%d].",
+                    recordedSize, snapshotFile, physicalSize));
+        }
     }
 
     /**
@@ -176,12 +300,16 @@ public class DataManager {
      * Rebuild the index file based on the log file
      */
     private void rebuildIndexFile() {
-        ByteBuffer[] buffers = logOperation.read();
+        rebuildIndexFile(logOperation, logIndexOperation);
+    }
+
+    private void rebuildIndexFile(LogOperation sourceLogOperation, LogIndexOperation destinationLogIndexOperation) {
+        ByteBuffer[] buffers = sourceLogOperation.read();
         ByteBuffer destination = byteBufferPool.allocate(MAX_CHUNK_SIZE);
         try {
             int position = 0;
             int blockSize = buffers[0].capacity();
-            int fileSize = (int) logOperation.size();
+            int fileSize = (int) sourceLogOperation.size();
             while (position < fileSize) {
                 while (position < fileSize && destination.hasRemaining()) {
                     int cur = position / blockSize;
@@ -204,10 +332,10 @@ public class DataManager {
                     position = position + Log.HEADER_BYTES + contentLength;
                 }
                 destination.limit(destination.position());
-                logIndexOperation.append(destination);
+                destinationLogIndexOperation.append(destination);
                 destination.clear();
             }
-            logIndexOperation.initialize();
+            destinationLogIndexOperation.initialize();
             logger.info("rebuild index file success.");
         } finally {
             byteBufferPool.recycle(destination);
@@ -466,7 +594,22 @@ public class DataManager {
      * @return res
      */
     public boolean shouldGenerateSnapshot(int snapshotGenerateThreshold) {
-        return logOperation.size() >= snapshotGenerateThreshold;
+        return !snapshotInstallationInProgress && logOperation.size() >= snapshotGenerateThreshold;
+    }
+
+    public boolean isInstalledSnapshot(InstallSnapshotMessage message) {
+        if (message == null || message.getChunk() == null) {
+            return false;
+        }
+        long offset = message.getOffset();
+        long snapshotSize = snapshot.size();
+        return message.isDone()
+                && message.getLastIncludeIndex() == snapshot.getLastIncludeIndex()
+                && message.getLastIncludeTerm() == snapshot.getLastIncludeTerm()
+                && offset >= 0
+                && offset <= snapshotSize
+                && message.getChunk().length <= snapshotSize - offset
+                && offset + message.getChunk().length == snapshotSize;
     }
 
     /**
@@ -497,30 +640,73 @@ public class DataManager {
             logger.warn("ignore invalid snapshot with lastIncludeIndex[{}]", lastIncludeIndex);
             return false;
         }
-        // if the lastIncludeIndex < oldGeneration.getLastIncludeIndex() means this message is an expired messages.
-        // need to prevent repeated consumption of expired messages
-        if (lastIncludeIndex <= snapshot.getLastIncludeIndex() && lastIncludeIndex != 0) {
-            throw new UnsupportedOperationException("the InstallSnapshotMessage is expired");
-        }
         int lastIncludeTerm = message.getLastIncludeTerm();
         String sourceId = message.getSourceId();
         long offset = message.getOffset();
+        byte[] chunk = message.getChunk();
+        if (sourceId == null || chunk == null) {
+            throw new IllegalArgumentException("snapshot source and chunk must not be null");
+        }
+        if (offset < 0) {
+            throw new IllegalArgumentException("snapshot offset must not be negative");
+        }
+
+        // A snapshot dump and an incoming snapshot share the generating
+        // metadata slot.  Do not let them use it at the same time.
+        if (context.getStateMachine().isGenerating()) {
+            logger.debug("snapshot installation is deferred while a local snapshot is being generated");
+            return false;
+        }
+
+        // A lost response for the final chunk can make the leader resend an
+        // already installed snapshot.  Treat it as an idempotent success
+        // instead of appending the final chunk a second time.
+        if (isInstalledSnapshot(message)) {
+            return true;
+        }
+
+        // if the lastIncludeIndex <= old snapshot index, this message is
+        // expired.  The exact completed-snapshot retry was handled above.
+        if (lastIncludeIndex <= snapshot.getLastIncludeIndex()) {
+            throw new UnsupportedOperationException("the InstallSnapshotMessage is expired");
+        }
+
+        // A snapshot below the local commit point cannot be installed: it
+        // would roll back already committed state.  This can happen when an
+        // old snapshot request is retried after the follower has progressed.
+        if (lastIncludeIndex < commitIndex) {
+            throw new UnsupportedOperationException(String.format(
+                    "the snapshot index[%d] is below commitIndex[%d]", lastIncludeIndex, commitIndex));
+        }
+
+        if (snapshotInstallationCompleting) {
+            // Keep the leader at the final offset while the queued completion
+            // task switches files. Returning false would reset it to offset 0.
+            boolean duplicateFinalChunk = message.isDone()
+                    && sourceId.equals(snapshotBuilder.getSnapshotSource())
+                    && lastIncludeIndex == snapshotBuilder.getLastIncludeIndex()
+                    && lastIncludeTerm == snapshotBuilder.getLastIncludeTerm()
+                    && offset + chunk.length == snapshotBuilder.getInstallOffset();
+            return duplicateFinalChunk;
+        }
+
         if (offset == 0L) {
             snapshotBuilder.setBaseInfo(lastIncludeIndex, lastIncludeTerm, sourceId);
+            snapshotInstallationInProgress = true;
+        } else if (!snapshotInstallationInProgress
+                || !sourceId.equals(snapshotBuilder.getSnapshotSource())
+                || lastIncludeIndex != snapshotBuilder.getLastIncludeIndex()
+                || lastIncludeTerm != snapshotBuilder.getLastIncludeTerm()) {
+            throw new IllegalArgumentException("the snapshot identity has changed, receive a message that offset!=0.");
         }
         long expectedOffset = snapshotBuilder.getInstallOffset();
-        if (!sourceId.equals(snapshotBuilder.getSnapshotSource())) {
-            throw new IllegalArgumentException("the snapshotSource has changed, receive a message that offset!=0.");
-        }
         if (offset != expectedOffset) {
             throw new IllegalArgumentException(String.format("the offset[%d] is unmatched. expect %d", offset, expectedOffset));
         }
-        snapshotBuilder.append(message.getChunk());
+        snapshotBuilder.append(chunk);
         if (message.isDone()) {
+            snapshotInstallationCompleting = true;
             completeBuildingSnapshot(snapshotBuilder, lastIncludeTerm, lastIncludeIndex, onComplete);
-            commitIndex = Math.max(commitIndex, lastIncludeIndex);
-            logFileMetadataRegion.recordCommitIndex(commitIndex);
-            logFileMetadataRegion.force();
         }
         return true;
     }
@@ -531,8 +717,9 @@ public class DataManager {
 
     private void completeBuildingSnapshot(SnapshotBuilder snapshotBuilder, int lastIncludeTerm,
                                           int lastIncludeIndex, Runnable onComplete) {
+        boolean installingSnapshot = snapshotBuilder == this.snapshotBuilder;
         if (context.isClosed()) {
-            context.getStateMachine().stopGenerating();
+            finishSnapshotOperation(installingSnapshot);
             return;
         }
         try {
@@ -540,22 +727,36 @@ public class DataManager {
             boolean completed = false;
             try {
                 snapshotBuilder.complete();
-                snapshot = new Snapshot(snapshotBuilder.getFile(), snapshotFileMetadataRegion, byteBufferPool);
-                File newLogFile = FileConstant.newLogFile(base, lastIncludeIndex, lastIncludeTerm);
-                File newLogIndexFile = FileConstant.newLogIndexFile(base, lastIncludeIndex, lastIncludeTerm);
-                long offset = logIndexOperation.getLogOffset(lastIncludeIndex + 1);
+                File generatingLogFile = FileConstant.newLogFile(base, lastIncludeIndex, lastIncludeTerm);
+                File generatingLogIndexFile = FileConstant.newLogIndexFile(base, lastIncludeIndex, lastIncludeTerm);
+                prepareGeneratingLogFiles(generatingLogFile, generatingLogIndexFile);
+                Log boundaryLog = getLog(lastIncludeIndex);
+                boolean boundaryMatches = boundaryLog != null && boundaryLog.getTerm() == lastIncludeTerm;
+                if (!installingSnapshot && !boundaryMatches) {
+                    // The local snapshot dump became obsolete while the
+                    // state machine was being serialized.  Do not compact a
+                    // suffix whose boundary no longer matches the dump.
+                    return;
+                }
+                boolean retainSuffix = boundaryMatches;
+                long offset = retainSuffix ? logIndexOperation.getLogOffset(lastIncludeIndex + 1) : -1L;
                 int oldLastIndex = getIndexOfLastLog();
                 int resultingLastIndex = offset == -1L ? lastIncludeIndex : oldLastIndex;
                 int resultingCommitIndex = Math.max(commitIndex, lastIncludeIndex);
+                if (resultingCommitIndex > resultingLastIndex) {
+                    throw new IllegalStateException(String.format(
+                            "resulting commitIndex[%d] exceeds lastIndex[%d]",
+                            resultingCommitIndex, resultingLastIndex));
+                }
                 LogOperation oldLogOperation = this.logOperation;
                 LogOperation newLogOperation;
                 LogIndexOperation oldLogIndexOperation = this.logIndexOperation;
                 LogIndexOperation newLogIndexOperation;
                 ServerProperties properties = context.getProperties();
                 if (properties.isSynLogFlush()) {
-                    newLogOperation = new SyncLogFile(newLogFile, byteBufferPool, generatingLogFileMetadataRegion);
+                    newLogOperation = new SyncLogFile(generatingLogFile, byteBufferPool, generatingLogFileMetadataRegion);
                 } else {
-                    newLogOperation = new AsyncLogFile(newLogFile, properties, fixedByteBufferPool, generatingLogFileMetadataRegion);
+                    newLogOperation = new AsyncLogFile(generatingLogFile, properties, fixedByteBufferPool, generatingLogFileMetadataRegion);
                 }
                 if (offset != -1L) {
                     // Keep the suffix after the snapshot boundary.
@@ -565,37 +766,133 @@ public class DataManager {
                 generatingLogFileMetadataRegion.recordLastIndex(resultingLastIndex);
                 generatingLogFileMetadataRegion.recordCommitIndex(resultingCommitIndex);
                 generatingLogFileMetadataRegion.force();
-                // 将generatingLogFileMetadataRegion中的内容转移到logFileMetadataRegion中，并替换newLogOperation中的logFileMetadataRegion
-                newLogOperation.exchangeLogFileMetadataRegion(logFileMetadataRegion);
+                if (properties.isSynLogFlush()) {
+                    newLogIndexOperation = new SyncLogIndexFile(generatingLogIndexFile, generatingLogIndexFileMetadataRegion,
+                            byteBufferPool, lastIncludeIndex);
+                } else {
+                    newLogIndexOperation = new AsyncLogIndexFile(generatingLogIndexFile, properties, fixedByteBufferPool,
+                            lastIncludeIndex, generatingLogIndexFileMetadataRegion);
+                }
+                if (!newLogOperation.isEmpty()) {
+                    rebuildIndexFile(newLogOperation, newLogIndexOperation);
+                }
+                // Close candidates before rename. This forces asynchronous
+                // writes and keeps promotion portable to platforms that do
+                // not allow renaming an open file.
+                newLogOperation.close();
+                newLogIndexOperation.close();
+
+                promoteSnapshotFiles(snapshotBuilder.getFile(), generatingLogFile, generatingLogIndexFile,
+                        lastIncludeIndex, lastIncludeTerm);
+                // All three replacement files are durable and visible before
+                // the snapshot header makes them the recovery target.
+                beginSnapshotMetadataCommit();
+                snapshotBuilder.commit();
+
+                // The generating headers remain intact until both formal
+                // headers are durable. Startup can replay these copies after
+                // a crash because the snapshot header is the commit point.
+                logFileMetadataRegion.copyFrom(generatingLogFileMetadataRegion);
+                logIndexFileMetadataRegion.copyFrom(generatingLogIndexFileMetadataRegion);
+                clearGeneratingMetadata();
+                File newLogFile = FileConstant.getLogFile(base, lastIncludeIndex, lastIncludeTerm);
+                File newLogIndexFile = FileConstant.getLogIndexFile(base, lastIncludeIndex, lastIncludeTerm);
+                if (properties.isSynLogFlush()) {
+                    newLogOperation = new SyncLogFile(newLogFile, byteBufferPool, logFileMetadataRegion);
+                    newLogIndexOperation = new SyncLogIndexFile(newLogIndexFile, logIndexFileMetadataRegion,
+                            byteBufferPool, lastIncludeIndex);
+                } else {
+                    newLogOperation = new AsyncLogFile(newLogFile, properties, fixedByteBufferPool, logFileMetadataRegion);
+                    newLogIndexOperation = new AsyncLogIndexFile(newLogIndexFile, properties, fixedByteBufferPool,
+                            lastIncludeIndex, logIndexFileMetadataRegion);
+                }
                 this.logOperation = newLogOperation;
                 nextIndex = resultingLastIndex + 1;
+                this.logIndexOperation = newLogIndexOperation;
+                commitIndex = resultingCommitIndex;
                 ThreadPoolExecutor subTaskExecutor = context.getSubTaskExecutor();
                 subTaskExecutor.execute(oldLogOperation::close);
                 subTaskExecutor.execute(oldLogIndexOperation::close);
-                if (properties.isSynLogFlush()) {
-                    newLogIndexOperation = new SyncLogIndexFile(newLogIndexFile, generatingLogIndexFileMetadataRegion,
-                            byteBufferPool, snapshot.getLastIncludeIndex());
-                } else {
-                    newLogIndexOperation = new AsyncLogIndexFile(newLogIndexFile, properties, fixedByteBufferPool,
-                            snapshot.getLastIncludeIndex(), generatingLogIndexFileMetadataRegion);
-                }
-                // 这里不需要更新generatingLogIndexFileMetadataRegion，因为此时新的logIndexFile还没写入内容
-                // 只需要替换newLogIndexOperation中的logIndexFileMetadataRegion即可，通过rebuildIndexFile可以修正Metadata
-                newLogIndexOperation.exchangeLogFileMetadataRegion(logIndexFileMetadataRegion);
-                this.logIndexOperation = newLogIndexOperation;
-                if (!logOperation.isEmpty() && logIndexOperation.isEmpty()) {
-                    rebuildIndexFile();
-                }
+                Snapshot oldSnapshot = this.snapshot;
+                this.snapshot = new Snapshot(FileConstant.getSnapshotFile(base, lastIncludeIndex, lastIncludeTerm),
+                        snapshotFileMetadataRegion, byteBufferPool);
+                oldSnapshot.close();
                 completed = true;
             } finally {
-                context.getStateMachine().stopGenerating();
+                finishSnapshotOperation(installingSnapshot);
                 if (completed && onComplete != null && !context.isClosed()) {
                     onComplete.run();
                 }
             }
             });
         } catch (RejectedExecutionException e) {
+            finishSnapshotOperation(installingSnapshot);
+        }
+    }
+
+    private void finishSnapshotOperation(boolean installingSnapshot) {
+        if (installingSnapshot) {
+            snapshotInstallationInProgress = false;
+            snapshotInstallationCompleting = false;
+        } else {
             context.getStateMachine().stopGenerating();
+        }
+    }
+
+    private void prepareGeneratingLogFiles(File generatingLogFile, File generatingLogIndexFile) {
+        try {
+            Files.deleteIfExists(generatingLogFile.toPath());
+            Files.deleteIfExists(generatingLogIndexFile.toPath());
+        } catch (IOException e) {
+            throw new OperateFileException("failed to reset generated log files.", e);
+        }
+        generatingLogFileMetadataRegion.clear();
+        generatingLogIndexFileMetadataRegion.clear();
+    }
+
+    private void clearGeneratingMetadata() {
+        // The formal snapshot/log/index headers are durable at this point.
+        // Clear the rollback record before clearing the generation marker: a
+        // crash in between must continue the new generation, never restore
+        // the old snapshot descriptor.
+        previousSnapshotFileMetadataRegion.clear();
+        previousSnapshotFileMetadataRegion.force();
+        generatingSnapshotFileMetadataRegion.clear();
+        generatingSnapshotFileMetadataRegion.force();
+        generatingLogFileMetadataRegion.clear();
+        generatingLogFileMetadataRegion.force();
+        generatingLogIndexFileMetadataRegion.clear();
+        generatingLogIndexFileMetadataRegion.force();
+    }
+
+    private void beginSnapshotMetadataCommit() {
+        long oldSnapshotSize = snapshotFileMetadataRegion.getFileSize();
+        previousSnapshotFileMetadataRegion.recordLastIncludeIndex(snapshotFileMetadataRegion.getLastIncludeIndex());
+        previousSnapshotFileMetadataRegion.recordLastIncludeTerm(snapshotFileMetadataRegion.getLastIncludeTerm());
+        previousSnapshotFileMetadataRegion.recordFileSize(-oldSnapshotSize - 1);
+        previousSnapshotFileMetadataRegion.force();
+    }
+
+    private void promoteSnapshotFiles(File generatingSnapshotFile, File generatingLogFile, File generatingLogIndexFile,
+                                      int lastIncludeIndex, int lastIncludeTerm) {
+        try {
+            promoteFile(generatingSnapshotFile,
+                    FileConstant.getSnapshotFile(base, lastIncludeIndex, lastIncludeTerm));
+            promoteFile(generatingLogFile,
+                    FileConstant.getLogFile(base, lastIncludeIndex, lastIncludeTerm));
+            promoteFile(generatingLogIndexFile,
+                    FileConstant.getLogIndexFile(base, lastIncludeIndex, lastIncludeTerm));
+        } catch (IOException e) {
+            throw new OperateFileException("failed to promote generated snapshot files.", e);
+        }
+    }
+
+    private void promoteFile(File source, File target) throws IOException {
+        try {
+            Files.move(source.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(source.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
         }
     }
 
@@ -685,6 +982,7 @@ public class DataManager {
         generatingLogIndexFileMetadataRegion.force();
         snapshotFileMetadataRegion.force();
         generatingSnapshotFileMetadataRegion.force();
+        previousSnapshotFileMetadataRegion.force();
     }
 
 }

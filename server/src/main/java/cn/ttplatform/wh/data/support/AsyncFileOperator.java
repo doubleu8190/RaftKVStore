@@ -234,6 +234,14 @@ public class AsyncFileOperator {
 
     public void close() {
         flushStrategy.synFlushAll();
+        try {
+            if (fileChannel.isOpen()) {
+                fileChannel.force(true);
+                fileChannel.close();
+            }
+        } catch (IOException e) {
+            throw new OperateFileException("failed to close the file channel.", e);
+        }
     }
 
     @ToString

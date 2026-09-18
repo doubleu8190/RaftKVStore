@@ -62,7 +62,7 @@ public class AsyncLogFile implements LogOperation {
             fileSize = append0(fileSize, logs.get(i));
         }
         logFileMetadataRegion.recordFileSize(fileSize);
-        logFileMetadataRegion.recordLastIndex(logs.get(logs.size() - 1).getIndex());
+        logFileMetadataRegion.recordLastIndex(logs.getLast().getIndex());
         return offsets;
     }
 

@@ -27,9 +27,12 @@ public class FileConstant {
     public static final String LOG_NAME_SUFFIX = ".log";
     public static final String INDEX_NAME_SUFFIX = ".index";
 
-    public static final String SNAPSHOT_GENERATING_FILE_NAME = "%d_%d.snapshot";
-    public static final String LOG_GENERATING_FILE_NAME = "%d_%d.log";
-    public static final String INDEX_GENERATING_FILE_NAME = "%d_%d.index";
+    public static final String SNAPSHOT_FILE_NAME = "%d_%d.snapshot";
+    public static final String LOG_FILE_NAME = "%d_%d.log";
+    public static final String INDEX_FILE_NAME = "%d_%d.index";
+    public static final String SNAPSHOT_GENERATING_FILE_NAME = "%d_%d.snapshot.tmp";
+    public static final String LOG_GENERATING_FILE_NAME = "%d_%d.log.tmp";
+    public static final String INDEX_GENERATING_FILE_NAME = "%d_%d.index.tmp";
 
     public static final String EMPTY_SNAPSHOT_FILE_NAME = "0_0.snapshot";
     public static final String EMPTY_LOG_FILE_NAME = "0_0.log";
@@ -58,19 +61,51 @@ public class FileConstant {
     public static final long GENERATING_SNAPSHOT_FILE_HEADER_SPACE_POSITION = SNAPSHOT_FILE_HEADER_SPACE_POSITION + SNAPSHOT_FILE_HEADER_SPACE_SIZE;
     public static final int GENERATING_SNAPSHOT_FILE_HEADER_SPACE_SIZE = SNAPSHOT_FILE_HEADER_SPACE_SIZE;
 
+    public static final long PREVIOUS_SNAPSHOT_FILE_HEADER_SPACE_POSITION = GENERATING_SNAPSHOT_FILE_HEADER_SPACE_POSITION
+            + GENERATING_SNAPSHOT_FILE_HEADER_SPACE_SIZE;
+    public static final int PREVIOUS_SNAPSHOT_FILE_HEADER_SPACE_SIZE = SNAPSHOT_FILE_HEADER_SPACE_SIZE;
+
     public static File newSnapshotFile(File parent, int lastIncludeIndex, int lastIncludeTerm) {
         return new File(parent, String.format(SNAPSHOT_GENERATING_FILE_NAME, lastIncludeTerm, lastIncludeIndex));
+    }
+
+    /**
+     * Return the snapshot file identified by the committed snapshot metadata.
+     *
+     * <p>Recovery uses the index/term stored in the formal metadata region,
+     * not directory order.  This prevents an uncommitted temporary snapshot
+     * from becoming visible after a crash.</p>
+     */
+    public static File getSnapshotFile(File parent, int lastIncludeIndex, int lastIncludeTerm) {
+        return new File(parent, String.format(SNAPSHOT_FILE_NAME, lastIncludeTerm, lastIncludeIndex));
     }
 
     public static File newLogFile(File parent, int lastIncludeIndex, int lastIncludeTerm) {
         return new File(parent, String.format(LOG_GENERATING_FILE_NAME, lastIncludeTerm, lastIncludeIndex));
     }
 
+    public static File getLogFile(File parent, int lastIncludeIndex, int lastIncludeTerm) {
+        return new File(parent, String.format(LOG_FILE_NAME, lastIncludeTerm, lastIncludeIndex));
+    }
+
     public static File newLogIndexFile(File parent, int lastIncludeIndex, int lastIncludeTerm) {
         return new File(parent, String.format(INDEX_GENERATING_FILE_NAME, lastIncludeTerm, lastIncludeIndex));
     }
 
+    public static File getLogIndexFile(File parent, int lastIncludeIndex, int lastIncludeTerm) {
+        return new File(parent, String.format(INDEX_FILE_NAME, lastIncludeTerm, lastIncludeIndex));
+    }
+
     public static File getLatestSnapshotFile(File parent) {
+        File metadataFile = new File(parent, METADATA_FILE_NAME);
+        if (metadataFile.isFile()) {
+            SnapshotFileMetadataRegion metadata = getSnapshotFileMetadataRegion(metadataFile);
+            return getSnapshotFile(parent, metadata.getLastIncludeIndex(), metadata.getLastIncludeTerm());
+        }
+        return findLatestSnapshotFile(parent);
+    }
+
+    private static File findLatestSnapshotFile(File parent) {
         File[] files = parent.listFiles();
         if (files == null || files.length == 0) {
             return new File(parent, EMPTY_SNAPSHOT_FILE_NAME);
@@ -99,10 +134,8 @@ public class FileConstant {
     }
 
     public static LogFileMetadataRegion getGeneratingLogFileMetadataRegion(File file) {
-        LogFileMetadataRegion region = new LogFileMetadataRegion(file, GENERATING_LOG_FILE_HEADER_SPACE_POSITION,
+        return new LogFileMetadataRegion(file, GENERATING_LOG_FILE_HEADER_SPACE_POSITION,
                 GENERATING_LOG_FILE_HEADER_SPACE_SIZE);
-        region.clear();
-        return region;
     }
 
     public static LogIndexFileMetadataRegion getLogIndexFileMetadataRegion(File file) {
@@ -110,10 +143,8 @@ public class FileConstant {
     }
 
     public static LogIndexFileMetadataRegion getGeneratingLogIndexFileMetadataRegion(File file) {
-        LogIndexFileMetadataRegion region = new LogIndexFileMetadataRegion(file, GENERATING_LOG_INDEX_FILE_HEADER_SPACE_POSITION,
+        return new LogIndexFileMetadataRegion(file, GENERATING_LOG_INDEX_FILE_HEADER_SPACE_POSITION,
                 GENERATING_LOG_INDEX_FILE_HEADER_SPACE_SIZE);
-        region.clear();
-        return region;
     }
 
     public static SnapshotFileMetadataRegion getSnapshotFileMetadataRegion(File file) {
@@ -121,8 +152,12 @@ public class FileConstant {
     }
 
     public static SnapshotFileMetadataRegion getGeneratingSnapshotFileMetadataRegion(File file) {
-        SnapshotFileMetadataRegion region = new SnapshotFileMetadataRegion(file, GENERATING_SNAPSHOT_FILE_HEADER_SPACE_POSITION, GENERATING_SNAPSHOT_FILE_HEADER_SPACE_SIZE);
-        region.clear();
-        return region;
+        return new SnapshotFileMetadataRegion(file, GENERATING_SNAPSHOT_FILE_HEADER_SPACE_POSITION,
+                GENERATING_SNAPSHOT_FILE_HEADER_SPACE_SIZE);
+    }
+
+    public static SnapshotFileMetadataRegion getPreviousSnapshotFileMetadataRegion(File file) {
+        return new SnapshotFileMetadataRegion(file, PREVIOUS_SNAPSHOT_FILE_HEADER_SPACE_POSITION,
+                PREVIOUS_SNAPSHOT_FILE_HEADER_SPACE_SIZE);
     }
 }

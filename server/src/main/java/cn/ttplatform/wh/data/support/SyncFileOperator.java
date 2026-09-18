@@ -32,12 +32,14 @@ public class SyncFileOperator {
     }
 
     public void append(long position, byte[] bytes, int length) {
-        ByteBuffer byteBuffer = bufferPool.allocate(bytes.length);
+        if (length < 0 || length > bytes.length) {
+            throw new IllegalArgumentException("invalid byte array length: " + length);
+        }
+        ByteBuffer byteBuffer = bufferPool.allocate(length);
         byteBuffer.put(bytes, 0, length);
         byteBuffer.flip();
-        byteBuffer.limit(byteBuffer.capacity());
         try {
-            fileChannel.write(byteBuffer, position);
+            writeFully(byteBuffer, position);
         } catch (IOException e) {
             throw new OperateFileException(String.format("failed to write %d bytes into file at position[%d].", length, position), e);
         } finally {
@@ -46,10 +48,13 @@ public class SyncFileOperator {
     }
 
     public int append(long position, ByteBuffer byteBuffer, int length) {
+        if (length < 0 || length > byteBuffer.capacity()) {
+            throw new IllegalArgumentException("invalid byte buffer length: " + length);
+        }
         byteBuffer.limit(length);
         byteBuffer.position(0);
         try {
-            return fileChannel.write(byteBuffer, position);
+            return writeFully(byteBuffer, position);
         } catch (IOException e) {
             throw new OperateFileException(String.format("failed to write %d bytes into file at position[%d].", length, position), e);
         }
@@ -68,13 +73,43 @@ public class SyncFileOperator {
     }
 
     public void readBytes(long position, ByteBuffer byteBuffer, int length) {
+        if (length < 0 || length > byteBuffer.capacity()) {
+            throw new IllegalArgumentException("invalid read length: " + length);
+        }
+        byteBuffer.clear();
+        byteBuffer.limit(length);
         try {
-            fileChannel.read(byteBuffer, position);
+            int read = 0;
+            while (read < length) {
+                int current = fileChannel.read(byteBuffer, position + read);
+                if (current < 0) {
+                    throw new OperateFileException(String.format(
+                            "unexpected end of file after reading %d of %d bytes at position[%d].",
+                            read, length, position));
+                }
+                if (current == 0) {
+                    Thread.onSpinWait();
+                    continue;
+                }
+                read += current;
+            }
         } catch (IOException e) {
-            throw new OperateFileException(String.format("failed to read %d bytes from file at position[%d].", byteBuffer.limit(), position), e);
+            throw new OperateFileException(String.format("failed to read %d bytes from file at position[%d].", length, position), e);
         }
         byteBuffer.flip();
-        byteBuffer.limit(length);
+    }
+
+    private int writeFully(ByteBuffer byteBuffer, long position) throws IOException {
+        int written = 0;
+        while (byteBuffer.hasRemaining()) {
+            int current = fileChannel.write(byteBuffer, position + written);
+            if (current == 0) {
+                Thread.onSpinWait();
+                continue;
+            }
+            written += current;
+        }
+        return written;
     }
 
     public void truncate(long position) {

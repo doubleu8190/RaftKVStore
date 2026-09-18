@@ -1,16 +1,26 @@
 package cn.ttplatform.wh.data;
 
 import cn.ttplatform.wh.GlobalContext;
+import cn.ttplatform.wh.StateMachine;
 import cn.ttplatform.wh.config.ServerProperties;
+import cn.ttplatform.wh.data.index.LogIndexFileMetadataRegion;
 import cn.ttplatform.wh.data.log.Log;
+import cn.ttplatform.wh.data.log.LogFileMetadataRegion;
 import cn.ttplatform.wh.data.log.LogFactory;
+import cn.ttplatform.wh.data.snapshot.SnapshotBuilder;
+import cn.ttplatform.wh.data.snapshot.SnapshotFileMetadataRegion;
 import cn.ttplatform.wh.support.DirectByteBufferPool;
+import cn.ttplatform.wh.support.FixedSizeLinkedBufferPool;
 import cn.ttplatform.wh.group.Cluster;
 import cn.ttplatform.wh.group.Endpoint;
 import cn.ttplatform.wh.support.Message;
+import java.io.File;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 import org.junit.Assert;
 import org.junit.Before;
@@ -89,6 +99,192 @@ public class DataManagerTest {
         endpoint.setNextIndex(1);
         message = dataManager.createAppendLogEntriesMessage(1, endpoint, 100);
         Assert.assertNotNull(message);
+    }
+
+    @Test
+    public void shouldSelectSnapshotRecordedInFormalMetadata() throws Exception {
+        File base = temporaryFolder.newFolder("snapshot-selection");
+        File formalSnapshot = FileConstant.getSnapshotFile(base, 2, 1);
+        File unrelatedNewerSnapshot = FileConstant.getSnapshotFile(base, 3, 1);
+        Assert.assertTrue(formalSnapshot.createNewFile());
+        Assert.assertTrue(unrelatedNewerSnapshot.createNewFile());
+
+        // The metadata file must be in the same directory as the files it
+        // governs, exactly as it is in a real data directory.
+        File sameDirectoryMetadata = new File(base, FileConstant.METADATA_FILE_NAME);
+        SnapshotFileMetadataRegion sameDirectoryRegion = new SnapshotFileMetadataRegion(sameDirectoryMetadata);
+        sameDirectoryRegion.recordLastIncludeIndex(2);
+        sameDirectoryRegion.recordLastIncludeTerm(1);
+        sameDirectoryRegion.force();
+
+        Assert.assertEquals(formalSnapshot, FileConstant.getLatestSnapshotFile(base));
+    }
+
+    @Test
+    public void shouldCommitSnapshotMetadataOnlyAfterSnapshotDataIsCompleted() throws Exception {
+        File base = temporaryFolder.newFolder("snapshot-builder");
+        File metadataFile = new File(base, FileConstant.METADATA_FILE_NAME);
+        SnapshotFileMetadataRegion formal = new SnapshotFileMetadataRegion(metadataFile);
+        SnapshotFileMetadataRegion generating = new SnapshotFileMetadataRegion(metadataFile,
+                FileConstant.GENERATING_SNAPSHOT_FILE_HEADER_SPACE_POSITION,
+                FileConstant.GENERATING_SNAPSHOT_FILE_HEADER_SPACE_SIZE);
+        SnapshotBuilder builder = new SnapshotBuilder(base, new DirectByteBufferPool(2, 1024, 4096), formal, generating);
+        builder.setBaseInfo(3, 2, "leader");
+        builder.append(new byte[]{1, 2, 3});
+        builder.complete();
+
+        Assert.assertEquals(0, formal.getLastIncludeIndex());
+        builder.commit();
+        Assert.assertEquals(3, formal.getLastIncludeIndex());
+        Assert.assertEquals(2, formal.getLastIncludeTerm());
+        Assert.assertEquals(3, formal.getFileSize());
+        Assert.assertTrue(builder.getFile().getName().endsWith(".snapshot.tmp"));
+    }
+
+    @Test
+    public void shouldRecoverDerivedMetadataAfterSnapshotCommit() throws Exception {
+        File base = temporaryFolder.newFolder("snapshot-metadata-recovery");
+        File metadataFile = new File(base, FileConstant.METADATA_FILE_NAME);
+        SnapshotFileMetadataRegion formalSnapshot = FileConstant.getSnapshotFileMetadataRegion(metadataFile);
+        SnapshotFileMetadataRegion generatingSnapshot =
+                FileConstant.getGeneratingSnapshotFileMetadataRegion(metadataFile);
+        LogFileMetadataRegion formalLog = FileConstant.getLogFileMetadataRegion(metadataFile);
+        LogFileMetadataRegion generatingLog = FileConstant.getGeneratingLogFileMetadataRegion(metadataFile);
+        LogIndexFileMetadataRegion formalIndex = FileConstant.getLogIndexFileMetadataRegion(metadataFile);
+        LogIndexFileMetadataRegion generatingIndex = FileConstant.getGeneratingLogIndexFileMetadataRegion(metadataFile);
+
+        File snapshotFile = FileConstant.getSnapshotFile(base, 3, 2);
+        Assert.assertTrue(snapshotFile.createNewFile());
+        Assert.assertTrue(FileConstant.newLogFile(base, 3, 2).createNewFile());
+        Assert.assertTrue(FileConstant.newLogIndexFile(base, 3, 2).createNewFile());
+
+        formalSnapshot.recordLastIncludeIndex(3);
+        formalSnapshot.recordLastIncludeTerm(2);
+        formalSnapshot.force();
+        generatingSnapshot.recordLastIncludeIndex(3);
+        generatingSnapshot.recordLastIncludeTerm(2);
+        generatingSnapshot.force();
+
+        // Simulate a crash immediately after the snapshot commit point. The
+        // formal log headers still describe the previous generation.
+        formalLog.recordLastIndex(9);
+        formalLog.recordCommitIndex(7);
+        formalLog.force();
+        formalIndex.recordFileSize(40);
+        formalIndex.force();
+        generatingLog.recordLastIndex(3);
+        generatingLog.recordCommitIndex(3);
+        generatingLog.force();
+        generatingIndex.force();
+
+        ServerProperties properties = new ServerProperties();
+        properties.setBase(base);
+        properties.setSynLogFlush(true);
+        GlobalContext context = GlobalContext.builder().properties(properties)
+                .byteBufferPool(new DirectByteBufferPool(10, 1024, 4096)).build();
+        context.setCluster(new Cluster(context));
+        DataManager recovered = new DataManager(context);
+
+        Assert.assertEquals(3, recovered.getLastIncludeIndex());
+        Assert.assertEquals(3, recovered.getCommitIndex());
+        Assert.assertEquals(3, recovered.getIndexOfLastLog());
+        SnapshotFileMetadataRegion recoveredGeneratingSnapshot =
+                FileConstant.getGeneratingSnapshotFileMetadataRegion(metadataFile);
+        LogFileMetadataRegion recoveredGeneratingLog = FileConstant.getGeneratingLogFileMetadataRegion(metadataFile);
+        LogIndexFileMetadataRegion recoveredGeneratingIndex =
+                FileConstant.getGeneratingLogIndexFileMetadataRegion(metadataFile);
+        Assert.assertEquals(0, recoveredGeneratingSnapshot.getLastIncludeIndex());
+        Assert.assertEquals(0, recoveredGeneratingLog.getLastIndex());
+        Assert.assertEquals(0, recoveredGeneratingIndex.getFileSize());
+        recovered.close();
+        Assert.assertFalse(FileConstant.newLogFile(base, 3, 2).exists());
+        Assert.assertFalse(FileConstant.newLogIndexFile(base, 3, 2).exists());
+    }
+
+    @Test
+    public void shouldRestorePreviousSnapshotMetadataAfterPartialCommit() throws Exception {
+        File base = temporaryFolder.newFolder("snapshot-metadata-rollback");
+        File metadataFile = new File(base, FileConstant.METADATA_FILE_NAME);
+        SnapshotFileMetadataRegion formal = FileConstant.getSnapshotFileMetadataRegion(metadataFile);
+        SnapshotFileMetadataRegion generating = FileConstant.getGeneratingSnapshotFileMetadataRegion(metadataFile);
+        SnapshotFileMetadataRegion previous = FileConstant.getPreviousSnapshotFileMetadataRegion(metadataFile);
+        Assert.assertTrue(FileConstant.getSnapshotFile(base, 2, 1).createNewFile());
+
+        formal.recordLastIncludeIndex(2);
+        formal.recordLastIncludeTerm(1);
+        formal.force();
+        // This is the durable rollback record written before the formal
+        // descriptor is changed. A crash interrupted the new commit below.
+        previous.recordLastIncludeIndex(2);
+        previous.recordLastIncludeTerm(1);
+        previous.recordFileSize(-1L);
+        previous.force();
+        generating.recordFileSize(3);
+        generating.recordLastIncludeIndex(3);
+        generating.recordLastIncludeTerm(2);
+        generating.force();
+        formal.recordLastIncludeIndex(3);
+        formal.recordLastIncludeTerm(2);
+        formal.force();
+
+        ServerProperties properties = new ServerProperties();
+        properties.setBase(base);
+        properties.setSynLogFlush(true);
+        GlobalContext context = GlobalContext.builder().properties(properties)
+                .byteBufferPool(new DirectByteBufferPool(10, 1024, 4096)).build();
+        context.setCluster(new Cluster(context));
+        DataManager recovered = new DataManager(context);
+
+        Assert.assertEquals(2, recovered.getLastIncludeIndex());
+        Assert.assertEquals(1, FileConstant.getSnapshotFileMetadataRegion(metadataFile).getLastIncludeTerm());
+        Assert.assertEquals(0, FileConstant.getPreviousSnapshotFileMetadataRegion(metadataFile).getFileSize());
+        recovered.close();
+    }
+
+    @Test
+    public void shouldRetainCommittedSuffixWhenCompletingSnapshot() throws Exception {
+        File base = temporaryFolder.newFolder("snapshot-suffix");
+        ServerProperties properties = new ServerProperties();
+        properties.setBase(base);
+        properties.setSynLogFlush(true);
+        DirectByteBufferPool bufferPool = new DirectByteBufferPool(10, 1024, 4096);
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>());
+        ThreadPoolExecutor subTaskExecutor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>());
+        StateMachine stateMachine = new StateMachine(new FixedSizeLinkedBufferPool(2));
+        GlobalContext context = GlobalContext.builder()
+                .properties(properties)
+                .byteBufferPool(bufferPool)
+                .executor(executor)
+                .subTaskExecutor(subTaskExecutor)
+                .stateMachine(stateMachine)
+                .build();
+        context.setCluster(new Cluster(context));
+        DataManager manager = new DataManager(context);
+        manager.pendingLog(LogFactory.createEntry(0, 1, 0, new byte[0]));
+        manager.pendingLog(LogFactory.createEntry(0, 1, 0, new byte[0]));
+        manager.pendingLog(LogFactory.createEntry(0, 1, 0, new byte[0]));
+        manager.advanceCommitIndex(3);
+
+        SnapshotBuilder builder = new SnapshotBuilder(base, bufferPool, manager.getSnapshotFileMetadataRegion(),
+                manager.getGeneratingSnapshotFileMetadataRegion());
+        builder.setBaseInfo(2, 1, "local");
+        builder.append(new byte[]{1, 2, 3});
+        stateMachine.startGenerating();
+        manager.completeBuildingSnapshot(builder, 1, 2);
+
+        executor.shutdown();
+        Assert.assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+        subTaskExecutor.shutdown();
+        Assert.assertTrue(subTaskExecutor.awaitTermination(5, TimeUnit.SECONDS));
+
+        Assert.assertEquals(2, manager.getLastIncludeIndex());
+        Assert.assertEquals(3, manager.getCommitIndex());
+        Assert.assertEquals(3, manager.getIndexOfLastLog());
+        Assert.assertNotNull(manager.getLog(3));
+        Assert.assertFalse(stateMachine.isGenerating());
+        manager.close();
     }
 
 //    @Test

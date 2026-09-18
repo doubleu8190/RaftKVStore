@@ -463,9 +463,15 @@ public class GlobalContext {
     }
 
     public void applySnapshot(int lastIncludeIndex) {
+        if (stateMachine.getApplied() >= lastIncludeIndex) {
+            return;
+        }
         ByteBuffer byteBuffer = dataManager.getSnapshotData();
-        stateMachine.applySnapshotData(byteBuffer, lastIncludeIndex);
-        byteBufferPool.recycle(byteBuffer);
+        try {
+            stateMachine.applySnapshotData(byteBuffer, lastIncludeIndex);
+        } finally {
+            byteBufferPool.recycle(byteBuffer);
+        }
     }
 
     public void applyLogs(List<Log> logs) {

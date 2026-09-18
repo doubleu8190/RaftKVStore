@@ -48,16 +48,25 @@ public class PriorityFlushStrategy implements FlushStrategy {
     @Override
     public void synFlushAll() {
         shutdown = true;
-        while (!blocks.isEmpty()) {
+        while (true) {
             AsyncFileOperator.Block block;
             synchronized (blocks) {
                 block = blocks.pollFirst();
             }
-            if (block != null) {
-                block.flush();
+            if (block == null) {
+                break;
             }
+            block.flush();
         }
         executor.shutdown();
+        try {
+            if (!executor.awaitTermination(30, TimeUnit.SECONDS)) {
+                executor.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            executor.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
     }
 
 }

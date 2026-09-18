@@ -69,7 +69,7 @@ public final class ClusterConditions {
         if (leaders.size() != 1) {
             return null;
         }
-        Node candidate = leaders.get(0);
+        Node candidate = leaders.getFirst();
         for (Node node : nodes) {
             if (!node.isStart() || node.getTerm() != candidate.getTerm()) {
                 return null;
