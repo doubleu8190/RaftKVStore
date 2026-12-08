@@ -21,8 +21,10 @@ FROM eclipse-temurin:21-jre
 WORKDIR /app
 RUN mkdir -p /data
 COPY --from=build /build/server/target/server-1.0-jar-with-dependencies.jar /app/server.jar
+COPY docker/entrypoint.sh /usr/local/bin/raftkv-entrypoint
 COPY docker/single/server.properties /app/config/server.properties
+RUN chmod 755 /usr/local/bin/raftkv-entrypoint
 VOLUME ["/data"]
-EXPOSE 6666 6665
-ENTRYPOINT ["java", "-jar", "/app/server.jar"]
+EXPOSE 6666 6665 5005
+ENTRYPOINT ["/usr/local/bin/raftkv-entrypoint"]
 CMD ["-c", "/app/config/server.properties"]

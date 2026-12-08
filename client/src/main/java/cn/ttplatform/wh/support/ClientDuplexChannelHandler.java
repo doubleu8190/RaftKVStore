@@ -12,14 +12,18 @@ import cn.ttplatform.wh.constant.DistributableType;
 import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
+
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+
+import lombok.Getter;
+import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
 
 /**
  * Netty handler that processes server responses and dispatches them to pending
  * {@link ResponseFuture} instances.
- *
+ * <p>
  * Handles:
  * - Normal responses: completes the matching future
  * - RedirectCommand: triggers leader reconnection via {@link RedirectHandler}
@@ -32,26 +36,17 @@ import lombok.extern.slf4j.Slf4j;
 @ChannelHandler.Sharable
 public class ClientDuplexChannelHandler extends ChannelDuplexHandler {
 
+    @Getter
     private final Map<String, ResponseFuture<?>> pendingRequests;
+    @Getter
     private final Map<String, Command> pendingCommands;
+    @Setter
     private volatile RedirectHandler redirectHandler;
     private volatile boolean redirecting;
 
     public ClientDuplexChannelHandler() {
         this.pendingRequests = new ConcurrentHashMap<>();
         this.pendingCommands = new ConcurrentHashMap<>();
-    }
-
-    public void setRedirectHandler(RedirectHandler redirectHandler) {
-        this.redirectHandler = redirectHandler;
-    }
-
-    public Map<String, ResponseFuture<?>> getPendingRequests() {
-        return pendingRequests;
-    }
-
-    public Map<String, Command> getPendingCommands() {
-        return pendingCommands;
     }
 
     /**
@@ -68,8 +63,7 @@ public class ClientDuplexChannelHandler extends ChannelDuplexHandler {
 
     @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) {
-        if (msg instanceof Command) {
-            Command command = (Command) msg;
+        if (msg instanceof Command command) {
             handleCommand(command);
         } else {
             log.warn("Received unexpected message type: {}", msg.getClass().getName());
@@ -99,27 +93,21 @@ public class ClientDuplexChannelHandler extends ChannelDuplexHandler {
             return;
         }
 
-        if (command instanceof RequestFailedCommand) {
-            RequestFailedCommand failed = (RequestFailedCommand) command;
+        if (command instanceof RequestFailedCommand failed) {
             future.completeExceptionally(
-                new ClientException("Server rejected request: " + failed.getFailedMessage()));
+                    new ClientException("Server rejected request: " + failed.getFailedMessage()));
             return;
         }
 
         try {
-            if (future instanceof ResponseFuture) {
-                completeFuture((ResponseFuture<Object>) future, command);
-            } else {
-                log.warn("Unknown future type for command id: {}", commandId);
-            }
+            completeFuture((ResponseFuture<Object>) future, command);
         } catch (Exception e) {
             log.error("Failed to handle response for command id: {}", commandId, e);
             future.completeExceptionally(
-                new ClientException("Failed to process response", e));
+                    new ClientException("Failed to process response", e));
         }
     }
 
-    @SuppressWarnings("unchecked")
     private void completeFuture(ResponseFuture<Object> future, Command command) {
         switch (command.getType()) {
             case DistributableType.SET_COMMAND_RESULT:
@@ -137,26 +125,26 @@ public class ClientDuplexChannelHandler extends ChannelDuplexHandler {
             case DistributableType.GET_CLUSTER_INFO_RESULT_COMMAND:
                 GetClusterInfoResultCommand infoResult = (GetClusterInfoResultCommand) command;
                 ClusterInfo info = ClusterInfo.builder()
-                    .leader(infoResult.getLeader())
-                    .phase(infoResult.getPhase())
-                    .mode(infoResult.getMode())
-                    .oldConfig(infoResult.getOldConfig())
-                    .newConfig(infoResult.getNewConfig())
-                    .size(infoResult.getSize())
-                    .build();
+                        .leader(infoResult.getLeader())
+                        .phase(infoResult.getPhase())
+                        .mode(infoResult.getMode())
+                        .oldConfig(infoResult.getOldConfig())
+                        .newConfig(infoResult.getNewConfig())
+                        .size(infoResult.getSize())
+                        .build();
                 future.complete(info);
                 break;
             default:
                 log.warn("Unexpected response type {} for command id: {}", command.getType(),
-                    command.getId());
+                        command.getId());
                 future.completeExceptionally(
-                    new ClientException("Unexpected response type: " + command.getType()));
+                        new ClientException("Unexpected response type: " + command.getType()));
         }
     }
 
     private void handleRedirect(RedirectCommand redirect) {
         log.info("Received redirect to leader: {}, endpointMetaData: {}",
-            redirect.getLeader(), redirect.getEndpointMetaData());
+                redirect.getLeader(), redirect.getEndpointMetaData());
 
         // Trigger reconnection to the leader
         redirecting = true;

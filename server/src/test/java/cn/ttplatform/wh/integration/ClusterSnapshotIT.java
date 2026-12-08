@@ -14,10 +14,12 @@ import cn.ttplatform.wh.Node;
 import cn.ttplatform.wh.RaftKVClient;
 import cn.ttplatform.wh.group.FaultyTransport;
 import cn.ttplatform.wh.integration.support.TestCluster;
+
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+
 import org.junit.After;
 import org.junit.Rule;
 import org.junit.Test;
@@ -50,39 +52,37 @@ public class ClusterSnapshotIT {
     @Test
     public void shouldInstallSnapshotOnFollowerThatMissedCompactedLogs() {
         nodes = TestCluster.startThreeNodes(temporaryFolder.getRoot().toPath(),
-            BASE_CLIENT_PORT, BASE_CONNECTOR_PORT, 1, 32);
+                BASE_CLIENT_PORT, BASE_CONNECTOR_PORT, 1, 32);
         Node leader = awaitExactlyOneLeader(nodes, WAIT);
         Node lagging = nodes.stream().filter(node -> node != leader).findFirst().orElseThrow();
         Node currentFollower = nodes.stream()
-            .filter(node -> node != leader && node != lagging)
-            .findFirst()
-            .orElseThrow();
+                .filter(node -> node != leader && node != lagging)
+                .findFirst()
+                .orElseThrow();
 
         lagging.stop();
 
         List<String> keys = new ArrayList<>();
         RaftKVClient client = new DefaultRaftKVClient();
-        client.connect("127.0.0.1", leader.getProperties().getPort());
-        try {
+        try (client) {
+            client.connect("127.0.0.1", leader.getProperties().getPort());
             for (int index = 0; index < 8; index++) {
                 String key = "snapshot:" + index;
                 keys.add(key);
                 assertTrue(client.setSync(key, "value:" + index, 5, TimeUnit.SECONDS));
             }
-        } finally {
-            client.close();
         }
 
         for (int index = 0; index < keys.size(); index++) {
             awaitAllStateValues(List.of(leader, currentFollower), keys.get(index),
-                "value:" + index, WAIT);
+                    "value:" + index, WAIT);
         }
 
         // At least one user log must be in the snapshot. This also waits for
         // the asynchronous snapshot compaction task to finish.
         awaitLastIncludedIndex(leader, 2, WAIT);
         assertTrue(leader.getContext().getDataManager().getIndexOfLastLog()
-            >= leader.getContext().getDataManager().getLastIncludeIndex());
+                >= leader.getContext().getDataManager().getLastIncludeIndex());
 
         Node recovered = TestCluster.restartNode(lagging);
         nodes.set(nodes.indexOf(lagging), recovered);
@@ -95,24 +95,22 @@ public class ClusterSnapshotIT {
     @Test
     public void shouldRetrySnapshotWhenFirstChunkIsDropped() {
         nodes = TestCluster.startThreeNodes(temporaryFolder.getRoot().toPath(),
-            BASE_CLIENT_PORT, BASE_CONNECTOR_PORT, 1, 32);
+                BASE_CLIENT_PORT, BASE_CONNECTOR_PORT, 1, 32);
         Node leader = awaitExactlyOneLeader(nodes, WAIT);
         Node lagging = nodes.stream().filter(node -> node != leader).findFirst().orElseThrow();
         Node currentFollower = nodes.stream()
-            .filter(node -> node != leader && node != lagging)
-            .findFirst()
-            .orElseThrow();
+                .filter(node -> node != leader && node != lagging)
+                .findFirst()
+                .orElseThrow();
 
         lagging.stop();
         RaftKVClient client = new DefaultRaftKVClient();
-        client.connect("127.0.0.1", leader.getProperties().getPort());
-        try {
+        try (client) {
+            client.connect("127.0.0.1", leader.getProperties().getPort());
             for (int index = 0; index < 8; index++) {
                 assertTrue(client.setSync("snapshot-retry:" + index, "value:" + index,
-                    5, TimeUnit.SECONDS));
+                        5, TimeUnit.SECONDS));
             }
-        } finally {
-            client.close();
         }
         awaitStateValues(currentFollower, leader);
         awaitLastIncludedIndex(leader, 2, WAIT);
@@ -132,28 +130,26 @@ public class ClusterSnapshotIT {
     @Test
     public void shouldRetrySnapshotWhenChunkResponseIsDropped() {
         nodes = TestCluster.startThreeNodes(temporaryFolder.getRoot().toPath(),
-            BASE_CLIENT_PORT, BASE_CONNECTOR_PORT, 1, 32);
+                BASE_CLIENT_PORT, BASE_CONNECTOR_PORT, 1, 32);
         Node leader = awaitExactlyOneLeader(nodes, WAIT);
         Node lagging = nodes.stream().filter(node -> node != leader).findFirst().orElseThrow();
         Node currentFollower = nodes.stream()
-            .filter(node -> node != leader && node != lagging)
-            .findFirst()
-            .orElseThrow();
+                .filter(node -> node != leader && node != lagging)
+                .findFirst()
+                .orElseThrow();
 
         lagging.stop();
         RaftKVClient client = new DefaultRaftKVClient();
-        client.connect("127.0.0.1", leader.getProperties().getPort());
-        try {
+        try (client) {
+            client.connect("127.0.0.1", leader.getProperties().getPort());
             for (int index = 0; index < 8; index++) {
                 assertTrue(client.setSync("snapshot-response-retry:" + index, "value:" + index,
-                    5, TimeUnit.SECONDS));
+                        5, TimeUnit.SECONDS));
             }
-        } finally {
-            client.close();
         }
         for (int index = 0; index < 8; index++) {
             awaitAllStateValues(List.of(leader, currentFollower), "snapshot-response-retry:" + index,
-                "value:" + index, WAIT);
+                    "value:" + index, WAIT);
         }
         awaitLastIncludedIndex(leader, 2, WAIT);
 
@@ -169,7 +165,7 @@ public class ClusterSnapshotIT {
         FaultyTransport recoveredTransport = TestCluster.installFaultyTransport(recovered);
         transports.add(recoveredTransport);
         recoveredTransport.dropNextMessage(recovered.getSelfId(), leader.getSelfId(),
-            INSTALL_SNAPSHOT_RESULT);
+                INSTALL_SNAPSHOT_RESULT);
 
         leaderTransport.clearSnapshotAttempts();
         leaderTransport.healAll();
@@ -183,14 +179,14 @@ public class ClusterSnapshotIT {
         assertEquals(Long.valueOf(0L), offsets.get(0));
         assertEquals(Long.valueOf(0L), offsets.get(1));
         assertTrue(recovered.getContext().getStateMachine().getApplied()
-            <= recovered.getContext().getDataManager().getIndexOfLastLog());
+                <= recovered.getContext().getDataManager().getIndexOfLastLog());
         assertTrue(recovered.getContext().getDataManager().getLastIncludeIndex() >= 1);
     }
 
     private static void awaitStateValues(Node follower, Node leader) {
         for (int index = 0; index < 8; index++) {
             awaitAllStateValues(List.of(leader, follower), "snapshot-retry:" + index,
-                "value:" + index, WAIT);
+                    "value:" + index, WAIT);
         }
     }
 }

@@ -27,11 +27,13 @@
 当前验证命令：
 
 ```bash
-mvn -pl server test-compile failsafe:integration-test failsafe:verify -DskipTests=false
+mvn -am -pl server test-compile \
+  org.apache.maven.plugins:maven-failsafe-plugin:3.5.4:integration-test \
+  org.apache.maven.plugins:maven-failsafe-plugin:3.5.4:verify -DskipTests=false
 mvn test -DskipTests=false
 ```
 
-真实多进程 kill/restart、日志内容破坏和长稳混沌测试仍属于后续阶段；当前进程内 Node 的停止/重启、日志尾部损坏和成员变更故障路径已经覆盖。
+真实多进程 kill/restart 已由 `ProcessClusterIT` 覆盖；日志内容破坏和长稳混沌测试仍属于后续阶段。当前进程内 Node 的停止/重启、日志尾部损坏和成员变更故障路径也已经覆盖。
 
 ## 2. 分层策略
 
@@ -553,7 +555,7 @@ profiles: ["failtest"]
 - [x] 添加日志/索引/commitIndex/NodeState 异常恢复 IT（当前覆盖索引丢失、commitIndex 超前）
 - [x] 添加成员变更 SYNCING/OLD_NEW/NEW 中断 IT
 - [x] 添加客户端重定向/超时/重试 IT
-- [ ] 添加本机多进程故障 harness
+- [x] 添加本机多进程故障 harness
 - [ ] 添加 Docker Compose fail-test profile
 - [ ] 添加固定 seed 混沌测试与不变量检查器
 - [ ] 在 CI 中拆分 `fast-integration` 与 `long-chaos` 两个 profile

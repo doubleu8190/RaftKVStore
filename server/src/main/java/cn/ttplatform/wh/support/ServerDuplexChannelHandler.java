@@ -3,6 +3,7 @@ package cn.ttplatform.wh.support;
 import cn.ttplatform.wh.GlobalContext;
 import cn.ttplatform.wh.Node;
 import cn.ttplatform.wh.cmd.Command;
+import cn.ttplatform.wh.cmd.GetCommand;
 import cn.ttplatform.wh.constant.DistributableType;
 import cn.ttplatform.wh.cmd.RedirectCommand;
 import cn.ttplatform.wh.config.ServerProperties;
@@ -71,6 +72,12 @@ public class ServerDuplexChannelHandler extends AbstractDuplexChannelHandler {
         // locally.  Redirecting it would make follower queries depend on the
         // very leader liveness that the caller is trying to observe.
         if (command.getType() == DistributableType.GET_CLUSTER_INFO_COMMAND) {
+            return true;
+        }
+        // A local-only GET is an explicit diagnostic request.  It must not be
+        // redirected, otherwise a process-level recovery test would observe
+        // the leader's value instead of the replica being inspected.
+        if (command instanceof GetCommand && ((GetCommand) command).isLocalOnly()) {
             return true;
         }
         if (!node.isLeader()) {

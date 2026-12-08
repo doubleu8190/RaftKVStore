@@ -47,16 +47,14 @@ public final class ProcessCluster implements AutoCloseable {
     private static final String[] NODE_IDS = {"A", "B", "C"};
 
     private final Path root;
-    private final Path configDirectory;
-    private final Path outputDirectory;
     private final String classpath;
     private final Map<String, ProcessNode> nodes;
     private volatile boolean closed;
 
     private ProcessCluster(Path root, List<PortPair> ports) {
         this.root = root.toAbsolutePath();
-        this.configDirectory = this.root.resolve("config");
-        this.outputDirectory = this.root.resolve("process-output");
+        Path configDirectory = this.root.resolve("config");
+        Path outputDirectory = this.root.resolve("process-output");
         this.classpath = absoluteClasspath();
         this.nodes = new LinkedHashMap<>();
         try {
@@ -490,7 +488,7 @@ public final class ProcessCluster implements AutoCloseable {
             try {
                 List<String> lines = Files.readAllLines(outputFile, StandardCharsets.UTF_8);
                 int from = Math.max(0, lines.size() - 20);
-                return lines.subList(from, lines.size()).stream().collect(Collectors.joining("\\n"));
+                return String.join("\\n", lines.subList(from, lines.size()));
             } catch (IOException e) {
                 return "<failed to read process output: " + e.getMessage() + ">";
             }

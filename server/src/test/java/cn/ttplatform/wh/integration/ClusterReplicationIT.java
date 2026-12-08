@@ -9,9 +9,11 @@ import cn.ttplatform.wh.Node;
 import cn.ttplatform.wh.RaftKVClient;
 import cn.ttplatform.wh.DefaultRaftKVClient;
 import cn.ttplatform.wh.integration.support.TestCluster;
+
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+
 import org.junit.After;
 import org.junit.Rule;
 import org.junit.Test;
@@ -42,11 +44,9 @@ public class ClusterReplicationIT {
 
         Node leader = leader(nodes).orElseThrow();
         RaftKVClient client = new DefaultRaftKVClient();
-        client.connect("127.0.0.1", leader.getProperties().getPort());
-        try {
+        try (client) {
+            client.connect("127.0.0.1", leader.getProperties().getPort());
             assertTrue(client.setSync("user:1", "alice", 5, TimeUnit.SECONDS));
-        } finally {
-            client.close();
         }
 
         awaitAllStateValues(nodes, "user:1", "alice", WAIT);
@@ -63,15 +63,13 @@ public class ClusterReplicationIT {
         follower.stop();
         Node leader = leader(nodes).orElseThrow();
         RaftKVClient client = new DefaultRaftKVClient();
-        client.connect("127.0.0.1", leader.getProperties().getPort());
-        try {
+        try (client) {
+            client.connect("127.0.0.1", leader.getProperties().getPort());
             assertTrue(client.setSync("follower-recovery", "ok", 5, TimeUnit.SECONDS));
-        } finally {
-            client.close();
         }
 
         awaitAllStateValues(nodes.stream().filter(node -> node != follower).toList(),
-            "follower-recovery", "ok", WAIT);
+                "follower-recovery", "ok", WAIT);
         Node recovered = cn.ttplatform.wh.integration.support.TestCluster.restartNode(follower);
         nodes.set(nodes.indexOf(follower), recovered);
         awaitAllStateValues(nodes, "follower-recovery", "ok", WAIT);

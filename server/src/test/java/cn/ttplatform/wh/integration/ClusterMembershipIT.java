@@ -17,17 +17,21 @@ import cn.ttplatform.wh.group.Phase;
 import cn.ttplatform.wh.support.ResponseFuture;
 import cn.ttplatform.wh.data.log.Log;
 import cn.ttplatform.wh.integration.support.TestCluster;
+
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+
 import org.junit.After;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
-/** End-to-end checks for adding a freshly bootstrapped member. */
+/**
+ * End-to-end checks for adding a freshly bootstrapped member.
+ */
 public class ClusterMembershipIT {
 
     private static final int BASE_CLIENT_PORT = 19000;
@@ -51,22 +55,20 @@ public class ClusterMembershipIT {
     @Test
     public void shouldAddFreshNodeAndCompleteAllJointConsensusPhases() {
         nodes = new ArrayList<>(TestCluster.startThreeNodes(
-            temporaryFolder.getRoot().toPath(), BASE_CLIENT_PORT, BASE_CONNECTOR_PORT));
+                temporaryFolder.getRoot().toPath(), BASE_CLIENT_PORT, BASE_CONNECTOR_PORT));
         Node initialLeader = awaitExactlyOneLeader(nodes, WAIT);
         write(initialLeader, "before-add", "replicated-before-membership-change");
         awaitAllStateValues(nodes, "before-add", "replicated-before-membership-change", WAIT);
 
         Node newNode = TestCluster.startSingletonNode(
-            temporaryFolder.getRoot().toPath(), "D", BASE_CLIENT_PORT + 30, BASE_CONNECTOR_PORT + 30);
+                temporaryFolder.getRoot().toPath(), "D", BASE_CLIENT_PORT + 30, BASE_CONNECTOR_PORT + 30);
         nodes.add(newNode);
 
         RaftKVClient client = new DefaultRaftKVClient();
-        client.connect("127.0.0.1", initialLeader.getProperties().getPort());
-        try {
+        try (client) {
+            client.connect("127.0.0.1", initialLeader.getProperties().getPort());
             assertTrue(client.addNodeSync("D", "127.0.0.1", BASE_CLIENT_PORT + 30,
-                BASE_CONNECTOR_PORT + 30, 10, TimeUnit.SECONDS));
-        } finally {
-            client.close();
+                    BASE_CONNECTOR_PORT + 30, 10, TimeUnit.SECONDS));
         }
 
         for (Node node : nodes) {
@@ -91,7 +93,7 @@ public class ClusterMembershipIT {
     @Test
     public void shouldResumeMembershipAfterLeaderStopsBeforeJointConfigCommit() {
         nodes = new ArrayList<>(TestCluster.startThreeNodes(
-            temporaryFolder.getRoot().toPath(), BASE_CLIENT_PORT, BASE_CONNECTOR_PORT));
+                temporaryFolder.getRoot().toPath(), BASE_CLIENT_PORT, BASE_CONNECTOR_PORT));
         Node oldLeader = awaitExactlyOneLeader(nodes, WAIT);
         awaitCommitIndex(oldLeader, oldLeader.getContext().getDataManager().getIndexOfLastLog(), WAIT);
         int initialLastLogIndex = oldLeader.getContext().getDataManager().getIndexOfLastLog();
@@ -99,22 +101,20 @@ public class ClusterMembershipIT {
         withholdJointEntryFromFollowers(oldLeader, nodes, initialLastLogIndex + 1);
 
         DefaultRaftKVClient client = new DefaultRaftKVClient();
-        client.connect("127.0.0.1", oldLeader.getProperties().getPort());
-        try {
+        try (client) {
+            client.connect("127.0.0.1", oldLeader.getProperties().getPort());
             client.addNode("D", "127.0.0.1", BASE_CLIENT_PORT + 30,
-                BASE_CONNECTOR_PORT + 30, 20_000L);
+                    BASE_CONNECTOR_PORT + 30, 20_000L);
             awaitPhase(oldLeader, Phase.OLD_NEW, WAIT);
             int jointConfigIndex = findLogIndex(oldLeader, Log.OLD_NEW);
             assertTrue("joint entry must not be committed yet",
-                oldLeader.getContext().getDataManager().getCommitIndex() < jointConfigIndex);
+                    oldLeader.getContext().getDataManager().getCommitIndex() < jointConfigIndex);
             assertTrue("joint entry must remain on the failed leader only",
-                nodes.stream().filter(node -> node != oldLeader && node != newNode)
-                    .allMatch(node -> node.getContext().getDataManager().getIndexOfLastLog()
-                        < jointConfigIndex));
+                    nodes.stream().filter(node -> node != oldLeader && node != newNode)
+                            .allMatch(node -> node.getContext().getDataManager().getIndexOfLastLog()
+                                    < jointConfigIndex));
             oldLeader.stop();
             transports.forEach(FaultyTransport::healAll);
-        } finally {
-            client.close();
         }
 
         // D was never admitted to the committed configuration. It has no
@@ -122,7 +122,7 @@ public class ClusterMembershipIT {
         // keep the assertion focused on the original three-node cluster.
         newNode.stop();
         List<Node> remaining = nodes.stream()
-            .filter(node -> node != oldLeader && node != newNode).toList();
+                .filter(node -> node != oldLeader && node != newNode).toList();
         Node newLeader = awaitExactlyOneLeader(remaining, WAIT);
         awaitStable(remaining);
         assertOldConfiguration(remaining);
@@ -135,7 +135,7 @@ public class ClusterMembershipIT {
         awaitStable(recoveredCluster);
         Node stableLeader = awaitExactlyOneLeader(recoveredCluster, WAIT);
         awaitCommitIndex(recoveredOldLeader,
-            stableLeader.getContext().getDataManager().getCommitIndex(), WAIT);
+                stableLeader.getContext().getDataManager().getCommitIndex(), WAIT);
         awaitPhase(recoveredOldLeader, Phase.STABLE, WAIT);
         assertOldConfiguration(recoveredCluster);
         assertNoDuplicateConfigLogs(recoveredCluster);
@@ -151,7 +151,7 @@ public class ClusterMembershipIT {
     @Test
     public void shouldResumeMembershipAfterLeaderStopsAfterJointConfigCommit() {
         nodes = new ArrayList<>(TestCluster.startThreeNodes(
-            temporaryFolder.getRoot().toPath(), BASE_CLIENT_PORT, BASE_CONNECTOR_PORT));
+                temporaryFolder.getRoot().toPath(), BASE_CLIENT_PORT, BASE_CONNECTOR_PORT));
         Node oldLeader = awaitExactlyOneLeader(nodes, WAIT);
         awaitCommitIndex(oldLeader, oldLeader.getContext().getDataManager().getIndexOfLastLog(), WAIT);
         int initialLastLogIndex = oldLeader.getContext().getDataManager().getIndexOfLastLog();
@@ -159,10 +159,10 @@ public class ClusterMembershipIT {
         withholdAppendResultsAtOrAfter(oldLeader, nodes, initialLastLogIndex + 2);
 
         DefaultRaftKVClient client = new DefaultRaftKVClient();
-        client.connect("127.0.0.1", oldLeader.getProperties().getPort());
-        try {
+        try (client) {
+            client.connect("127.0.0.1", oldLeader.getProperties().getPort());
             client.addNode("D", "127.0.0.1", BASE_CLIENT_PORT + 30,
-                BASE_CONNECTOR_PORT + 30, 20_000L);
+                    BASE_CONNECTOR_PORT + 30, 20_000L);
             awaitPhase(oldLeader, Phase.NEW, WAIT);
             int jointConfigIndex = findLogIndex(oldLeader, Log.OLD_NEW);
             assertTrue(oldLeader.getContext().getDataManager().getCommitIndex() >= jointConfigIndex);
@@ -170,8 +170,6 @@ public class ClusterMembershipIT {
                 awaitCommitIndex(node, jointConfigIndex, WAIT);
             }
             oldLeader.stop();
-        } finally {
-            client.close();
         }
 
         List<Node> remaining = nodes.stream().filter(node -> node != oldLeader).toList();
@@ -184,7 +182,7 @@ public class ClusterMembershipIT {
         Node stableLeader = awaitExactlyOneLeader(nodes, WAIT);
         awaitAllCommitIndexes(nodes, stableLeader.getContext().getDataManager().getCommitIndex());
         awaitCommitIndex(recoveredOldLeader,
-            stableLeader.getContext().getDataManager().getCommitIndex(), WAIT);
+                stableLeader.getContext().getDataManager().getCommitIndex(), WAIT);
         awaitPhase(recoveredOldLeader, Phase.STABLE, WAIT);
         assertMembershipIsStable(nodes);
         // A committed C_old,new must be followed by exactly one C_new, even
@@ -200,32 +198,32 @@ public class ClusterMembershipIT {
     @Test
     public void shouldRequireBothQuorumsDuringJointConsensus() {
         nodes = new ArrayList<>(TestCluster.startThreeNodes(
-            temporaryFolder.getRoot().toPath(), BASE_CLIENT_PORT, BASE_CONNECTOR_PORT));
+                temporaryFolder.getRoot().toPath(), BASE_CLIENT_PORT, BASE_CONNECTOR_PORT));
         Node oldLeader = awaitExactlyOneLeader(nodes, WAIT);
         awaitCommitIndex(oldLeader, oldLeader.getContext().getDataManager().getIndexOfLastLog(), WAIT);
         int initialLastLogIndex = oldLeader.getContext().getDataManager().getIndexOfLastLog();
         startJoiningNode();
 
         DefaultRaftKVClient client = new DefaultRaftKVClient();
-        client.connect("127.0.0.1", oldLeader.getProperties().getPort());
-        ResponseFuture<Boolean> change;
-        try {
+        try (client) {
+            client.connect("127.0.0.1", oldLeader.getProperties().getPort());
+            ResponseFuture<Boolean> change;
             change = client.addNode("D", "127.0.0.1", BASE_CLIENT_PORT + 30,
-                BASE_CONNECTOR_PORT + 30, 20_000L);
+                    BASE_CONNECTOR_PORT + 30, 20_000L);
             awaitPhase(oldLeader, Phase.OLD_NEW, WAIT);
             int jointConfigIndex = oldLeader.getContext().getDataManager().getIndexOfLastLog();
             assertTrue(jointConfigIndex > oldLeader.getContext().getDataManager().getCommitIndex());
             withholdAppendResultsAtOrAfter(oldLeader, nodes, jointConfigIndex);
 
             Node oldFollower = nodes.stream()
-                .filter(node -> node != oldLeader && !"D".equals(node.getSelfId()))
-                .findFirst().orElseThrow();
+                    .filter(node -> node != oldLeader && !"D".equals(node.getSelfId()))
+                    .findFirst().orElseThrow();
             Node otherOldFollower = nodes.stream()
-                .filter(node -> node != oldLeader && node != oldFollower && !"D".equals(node.getSelfId()))
-                .findFirst().orElseThrow();
+                    .filter(node -> node != oldLeader && node != oldFollower && !"D".equals(node.getSelfId()))
+                    .findFirst().orElseThrow();
             TestCluster.partition(transports,
-                Set.of(oldLeader.getSelfId(), oldFollower.getSelfId()),
-                Set.of(otherOldFollower.getSelfId(), "D"));
+                    Set.of(oldLeader.getSelfId(), oldFollower.getSelfId()),
+                    Set.of(otherOldFollower.getSelfId(), "D"));
 
             // Delayed packets that were already in flight are intentionally
             // given less time than the fault delay; no new request can cross
@@ -236,7 +234,7 @@ public class ClusterMembershipIT {
             // which side times out first.
             sleep(50, TimeUnit.MILLISECONDS);
             assertTrue("joint entry must not commit without both quorums",
-                oldLeader.getContext().getDataManager().getCommitIndex() < jointConfigIndex);
+                    oldLeader.getContext().getDataManager().getCommitIndex() < jointConfigIndex);
             assertEquals(Phase.OLD_NEW, oldLeader.getContext().currentPhase());
 
             TestCluster.partition(transports, Set.of(), Set.of());
@@ -244,7 +242,6 @@ public class ClusterMembershipIT {
         } finally {
             TestCluster.partition(transports, Set.of(), Set.of());
             transports.forEach(FaultyTransport::healAll);
-            client.close();
         }
         // This test's contract ends at proving that C_old,new was not
         // committed under the partition and that the original quorum can
@@ -252,11 +249,11 @@ public class ClusterMembershipIT {
         // not included in the final quorum assertion; its full catch-up is
         // covered by shouldAddFreshNodeAndCompleteAllJointConsensusPhases.
         List<Node> originalMembers = nodes.stream()
-            .filter(node -> !"D".equals(node.getSelfId())).toList();
+                .filter(node -> !"D".equals(node.getSelfId())).toList();
         awaitStable(originalMembers);
         Node stableLeader = awaitExactlyOneLeader(originalMembers, WAIT);
         awaitAllCommitIndexes(originalMembers,
-            stableLeader.getContext().getDataManager().getCommitIndex());
+                stableLeader.getContext().getDataManager().getCommitIndex());
         assertMembershipIsStable(originalMembers);
     }
 
@@ -276,7 +273,7 @@ public class ClusterMembershipIT {
 
     private Node startJoiningNode() {
         Node newNode = TestCluster.startSingletonNode(
-            temporaryFolder.getRoot().toPath(), "D", BASE_CLIENT_PORT + 30, BASE_CONNECTOR_PORT + 30);
+                temporaryFolder.getRoot().toPath(), "D", BASE_CLIENT_PORT + 30, BASE_CONNECTOR_PORT + 30);
         nodes.add(newNode);
         return newNode;
     }
@@ -286,7 +283,7 @@ public class ClusterMembershipIT {
      * synchronization prefix and heartbeats through.
      */
     private void withholdAppendResultsAtOrAfter(Node leader, List<Node> clusterNodes,
-                                                 int minimumLastLogIndex) {
+                                                int minimumLastLogIndex) {
         for (Node node : clusterNodes) {
             if (node == leader || "D".equals(node.getSelfId())) {
                 continue;
@@ -294,7 +291,7 @@ public class ClusterMembershipIT {
             FaultyTransport transport = TestCluster.installFaultyTransport(node);
             transports.add(transport);
             transport.dropAppendEntriesResultsAtOrAfter(node.getSelfId(),
-                leader.getSelfId(), minimumLastLogIndex);
+                    leader.getSelfId(), minimumLastLogIndex);
         }
     }
 
@@ -311,9 +308,11 @@ public class ClusterMembershipIT {
         }
     }
 
-    /** Prevent the uncommitted joint entry from reaching any follower. */
+    /**
+     * Prevent the uncommitted joint entry from reaching any follower.
+     */
     private void withholdJointEntryFromFollowers(Node leader, List<Node> clusterNodes,
-                                                  int minimumLastLogIndex) {
+                                                 int minimumLastLogIndex) {
         for (Node node : clusterNodes) {
             if ("D".equals(node.getSelfId())) {
                 continue;
@@ -322,9 +321,9 @@ public class ClusterMembershipIT {
             transports.add(transport);
             if (node == leader) {
                 clusterNodes.stream()
-                    .filter(follower -> follower != leader)
-                    .forEach(follower -> transport.dropAppendEntriesAtOrAfter(
-                        leader.getSelfId(), follower.getSelfId(), minimumLastLogIndex));
+                        .filter(follower -> follower != leader)
+                        .forEach(follower -> transport.dropAppendEntriesAtOrAfter(
+                                leader.getSelfId(), follower.getSelfId(), minimumLastLogIndex));
             }
         }
     }
@@ -332,9 +331,9 @@ public class ClusterMembershipIT {
     private void assertNoDuplicateConfigLogs(List<Node> clusterNodes) {
         for (Node node : clusterNodes) {
             assertTrue("duplicate OLD_NEW entries on " + node.getSelfId(),
-                countLogs(node, Log.OLD_NEW) <= 1);
+                    countLogs(node, Log.OLD_NEW) <= 1);
             assertTrue("duplicate NEW entries on " + node.getSelfId(),
-                countLogs(node, Log.NEW) <= 1);
+                    countLogs(node, Log.NEW) <= 1);
         }
     }
 
@@ -364,11 +363,11 @@ public class ClusterMembershipIT {
     private void assertMembershipIsStable(List<Node> clusterNodes) {
         for (Node node : clusterNodes) {
             assertEquals("unexpected old config on " + node.getSelfId(),
-                4, node.getContext().getCluster().getOldConfigSize());
+                    4, node.getContext().getCluster().getOldConfigSize());
             assertEquals("unexpected new config on " + node.getSelfId(),
-                0, node.getContext().getCluster().getNewConfigSize());
+                    0, node.getContext().getCluster().getNewConfigSize());
             assertTrue("D missing from config on " + node.getSelfId(),
-                node.getContext().getCluster().inOldConfig("D"));
+                    node.getContext().getCluster().inOldConfig("D"));
         }
     }
 

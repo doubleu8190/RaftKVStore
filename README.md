@@ -370,11 +370,50 @@ java -DENV_NODE_ID=node-A -DENV_PORT=9999 -jar server/target/server-1.0-jar-with
 - **LazyFlushStrategy**：延迟批量刷盘，按时间间隔或缓冲区填充比例触发 flush
 - **双通道架构**：客户端连接和节点间连接使用独立的 Netty pipeline
 
+## 性能测试结果
+
+2026-12-08 对当前工作区代码进行了单节点和三节点集群实测，共执行 **72 组测试、4,758,000 个正式请求，失败 0 次**。
+压测前后逐个节点读取并校验 1,000 个键，全部通过；三节点集群在测试前后均为 `STABLE`。
+
+### 测试环境与方法
+
+- Apple M1 Pro（10 核）、32 GB 内存、macOS 15.8.3、OpenJDK 21.0.11。
+- 单节点使用 `singleton` 模式；三节点使用同机三个独立 JVM，经 loopback TCP 通信，两种部署依次测试。
+- 每个服务端 JVM 使用 `-Xms256m -Xmx512m -XX:+UseG1GC`，保留默认异步刷盘和 INFO 日志，复制合并等待为 10ms。
+- 使用自带 `ClientBenchmark` 的 blocking 模式，测试 1 / 16 / 64 并发；value 为 128 B，循环覆盖 1,000 个预置键。
+- 每种负载重复三轮。下表采用 64 并发补充测试：纯写、读写各半每轮 10 万请求，纯读每轮 50 万请求，每轮先预热 1,000 次。
+
+### 单节点结果
+
+| 负载 | 吞吐量（次/秒） | P95 延迟 | P99 延迟 |
+|---|---:|---:|---:|
+| 纯写 SET | 13,290 | 5.50ms | 8.42ms |
+| 50% GET / 50% SET | 25,409 | 3.84ms | 4.89ms |
+| 纯读 GET | 110,781 | 0.76ms | 1.10ms |
+
+### 三节点集群结果
+
+| 负载 | 吞吐量（次/秒） | P95 延迟 | P99 延迟 |
+|---|---:|---:|---:|
+| 纯写 SET | 7,634 | 13.83ms | 16.95ms |
+| 50% GET / 50% SET | 7,448 | 13.73ms | 16.11ms |
+| 纯读 GET | 108,585 | 0.79ms | 1.19ms |
+
+表中各指标分别取三轮中位数，P95 / P99 未合并为跨轮总体百分位。三节点纯写吞吐约为单节点的 **57.4%**，
+读写各半约为 **29.3%**，纯读约为 **98.0%**。三节点纯写吞吐在三轮间为 **5,854–8,866 次/秒**，存在明显波动。
+基础测试中，三节点纯写在 1 / 16 / 64 并发下分别约为 69 / 1,233 / 6,398 次/秒，体现了并发和批量复制对吞吐的影响。
+
+这些结果是同机、异步刷盘条件下的性能基线，每轮计时约 4–17 秒，未覆盖跨机网络、同步 fsync、长期稳定负载或故障恢复。
+纯读使用当前实现的普通 GET 路径，本次未验证其线性一致性；最终键值校验也不证明每次覆盖写入的顺序或崩溃持久性。
+
+完整参数、全部并发梯度和轮间范围见[性能测试报告](docs/performance/2026-12-08/report.md)，
+逐轮数据见[基础测试 CSV](docs/performance/2026-12-08/baseline.csv)和[64 并发补充测试 CSV](docs/performance/2026-12-08/extended.csv)。
+
 ## Docker 部署
 
 项目提供两套 Compose 文件：默认的 `docker-compose.yml` 用于单机模式，
 `docker-compose.cluster.yml` 用于 3 节点 Raft 集群。镜像采用多阶段构建，
-运行时使用 Java 21 JRE，数据通过 named volume 持久化。
+运行时使用 Java 21 JRE，数据通过 volume 持久化。
 
 ### 单机模式
 
@@ -388,7 +427,12 @@ docker compose down
 ```
 
 可通过 `RAFTKV_PORT` 修改宿主机端口，例如 `RAFTKV_PORT=18080 docker compose up -d`。
-容器内端口固定为 6666，数据保存在 `raftkv_single_data` volume 中。
+容器内业务端口固定为 6666，数据保存在 `./data` 中。
+
+远程 Debug 默认监听宿主机 `5005`，可通过 `RAFTKV_DEBUG_PORT` 修改端口。IDE 使用
+远程 JVM 调试配置连接 `localhost:5005`，默认不暂停应用启动；如需等待调试器连接，
+启动时设置 `RAFTKV_JAVA_DEBUG_SUSPEND=y`。设置 `RAFTKV_JAVA_DEBUG=false` 可关闭
+远程 Debug。
 
 ### 集群模式
 
@@ -401,10 +445,14 @@ docker compose -f docker-compose.cluster.yml down
 
 集群包含 `raftkv-a`、`raftkv-b`、`raftkv-c` 三个节点。节点间使用 Compose
 网络中的服务名（`raftkv-a` 等）和容器端口 6665/6666 通信，宿主机默认映射为
-6665/6666、7776/7777、8887/8888。每个节点使用独立的 named volume
-（`raftkv_a_data`、`raftkv_b_data`、`raftkv_c_data`）。如宿主机端口冲突，可通过
+6665/6666、7776/7777、8887/8888。每个节点使用独立的数据目录
+（`./data/a`、`./data/b`、`./data/c`）。如宿主机端口冲突，可通过
 `RAFTKV_A_PORT`、`RAFTKV_B_PORT`、`RAFTKV_C_PORT` 及对应的
 `*_CONNECTOR_PORT` 环境变量修改映射端口；不要修改节点配置中的容器端口。
+
+集群节点的远程 Debug 宿主机端口默认为 A/B/C 节点 `5005`/`5006`/`5007`，IDE
+分别连接对应端口；可通过 `RAFTKV_A_DEBUG_PORT`、`RAFTKV_B_DEBUG_PORT` 和
+`RAFTKV_C_DEBUG_PORT` 修改映射端口。
 
 集群配置文件位于 `docker/cluster/*.properties`，如需调整节点数量或网络，复制
 并修改该文件后再创建对应的 Compose 服务。

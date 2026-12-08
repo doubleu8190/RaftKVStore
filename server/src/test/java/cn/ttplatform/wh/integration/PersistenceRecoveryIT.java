@@ -2,8 +2,7 @@ package cn.ttplatform.wh.integration;
 
 import static cn.ttplatform.wh.integration.support.ClusterConditions.awaitAllStateValues;
 import static cn.ttplatform.wh.integration.support.ClusterConditions.awaitExactlyOneLeader;
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.*;
 
 import cn.ttplatform.wh.DefaultRaftKVClient;
 import cn.ttplatform.wh.Node;
@@ -113,7 +112,7 @@ public class PersistenceRecoveryIT {
         Node recovered = TestCluster.restartNode(target);
         nodes.set(nodes.indexOf(target), recovered);
         assertEquals("present", recovered.getContext().getStateMachine().get("truncate-before"));
-        assertEquals(null, recovered.getContext().getStateMachine().get("truncate-tail"));
+        assertNull(recovered.getContext().getStateMachine().get("truncate-tail"));
         assertTrue(recovered.getContext().getDataManager().getIndexOfLastLog() < lastIndex);
 
     }
@@ -141,11 +140,9 @@ public class PersistenceRecoveryIT {
 
     private static void write(Node leader, String key, String value) {
         RaftKVClient client = new DefaultRaftKVClient();
-        client.connect("127.0.0.1", leader.getProperties().getPort());
-        try {
+        try (client) {
+            client.connect("127.0.0.1", leader.getProperties().getPort());
             assertTrue(client.setSync(key, value, 5, TimeUnit.SECONDS));
-        } finally {
-            client.close();
         }
     }
 

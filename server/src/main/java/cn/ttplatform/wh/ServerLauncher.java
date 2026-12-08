@@ -60,14 +60,14 @@ public class ServerLauncher {
         }
         if (commandLine.hasOption(MODE_OPTION)) {
             String mode = commandLine.getOptionValue(MODE_OPTION);
-            if (RunMode.SINGLETON.toString().equals(mode.toUpperCase())) {
-                properties.setMode(RunMode.SINGLETON);
-                properties.setClusterInfo(null);
-            } else {
+            if (RunMode.CLUSTER.toString().equals(mode.toUpperCase())) {
                 properties.setMode(RunMode.CLUSTER);
                 if (commandLine.hasOption(CLUSTER_OPTION)) {
                     properties.setClusterInfo(commandLine.getOptionValue(CLUSTER_OPTION));
                 }
+            } else {
+                properties.setMode(RunMode.SINGLETON);
+                properties.setClusterInfo(null);
             }
         }
         if (commandLine.hasOption(ID_OPTION)) {

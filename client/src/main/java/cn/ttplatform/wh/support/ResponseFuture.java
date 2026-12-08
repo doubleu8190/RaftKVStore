@@ -1,11 +1,13 @@
 package cn.ttplatform.wh.support;
 
+import lombok.Getter;
+
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 /**
  * A {@link CompletableFuture} wrapper that holds metadata about a pending Raft command.
- *
+ * <p>
  * Supports both blocking (sync) and callback (async) result retrieval:
  * - Sync:  {@code future.get(timeout, unit)}
  * - Async: {@code future.thenAccept(callback)}
@@ -14,6 +16,7 @@ import java.util.concurrent.TimeUnit;
  * @author Wang Hao
  * @date 2021/5/26 21:25
  */
+@Getter
 public class ResponseFuture<T> extends CompletableFuture<T> {
 
     private final String commandId;
@@ -27,9 +30,9 @@ public class ResponseFuture<T> extends CompletableFuture<T> {
     /**
      * Create a new ResponseFuture with an auto-timeout.
      *
-     * @param commandId  the command ID for correlation
-     * @param timeoutMs  timeout in milliseconds; &lt;= 0 means no timeout
-     * @param <T>        the expected result type
+     * @param commandId the command ID for correlation
+     * @param timeoutMs timeout in milliseconds; &lt;= 0 means no timeout
+     * @param <T>       the expected result type
      * @return a new ResponseFuture
      */
     public static <T> ResponseFuture<T> create(String commandId, long timeoutMs) {
@@ -40,19 +43,11 @@ public class ResponseFuture<T> extends CompletableFuture<T> {
         return future;
     }
 
-    public String getCommandId() {
-        return commandId;
-    }
-
-    public long getCreateTimeNanos() {
-        return createTimeNanos;
-    }
-
     /**
      * Convenience method for blocking with a default-style get.
      *
-     * @param timeout  timeout duration
-     * @param unit     time unit
+     * @param timeout timeout duration
+     * @param unit    time unit
      * @return the result
      * @throws ClientException on timeout or failure
      */

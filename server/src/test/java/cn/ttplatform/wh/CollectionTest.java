@@ -23,7 +23,7 @@ public class CollectionTest {
         IntStream.range(0, count).forEach(index -> integers.add(1));
         log.info("LinkedList add {} element cost {} ns.", count, System.nanoTime() - begin);
         begin = System.nanoTime();
-        IntStream.range(0, count).forEach(index -> integers.get(index));
+        IntStream.range(0, count).forEach(integers::get);
         log.info("LinkedList get {} element cost {} ns.", count, System.nanoTime() - begin);
         begin = System.nanoTime();
         integers.subList(10000, 90000);
@@ -43,7 +43,7 @@ public class CollectionTest {
         IntStream.range(0, count).forEach(index -> integers.add(1));
         log.info("ArrayList add {} element cost {} ns.", count, System.nanoTime() - begin);
         begin = System.nanoTime();
-        IntStream.range(0, count).forEach(index -> integers.get(index));
+        IntStream.range(0, count).forEach(integers::get);
         log.info("ArrayList get {} element cost {} ns.", count, System.nanoTime() - begin);
         begin = System.nanoTime();
         integers.subList(10000, 90000);
@@ -51,7 +51,7 @@ public class CollectionTest {
         ArrayList<Integer> clone = (ArrayList<Integer>) integers.clone();
         begin = System.nanoTime();
         while (!integers.isEmpty()) {
-            integers.remove(0);
+            integers.removeFirst();
         }
         log.info("ArrayList remove {} element from first cost {} ns.", count, System.nanoTime() - begin);
         begin = System.nanoTime();
@@ -69,10 +69,10 @@ public class CollectionTest {
         IntStream.range(0, count).forEach(index -> map.put(index, index));
         log.info("LinkedHashMap add {} element cost {} ns.", count, System.nanoTime() - begin);
         begin = System.nanoTime();
-        IntStream.range(0, count).forEach(index -> map.get(index));
+        IntStream.range(0, count).forEach(map::get);
         log.info("LinkedHashMap get {} element cost {} ns.", count, System.nanoTime() - begin);
         begin = System.nanoTime();
-        IntStream.range(0, count).forEach(index -> map.remove(index));
+        IntStream.range(0, count).forEach(map::remove);
         log.info("LinkedHashMap remove {} element cost {} ns.", count, System.nanoTime() - begin);
     }
 
@@ -84,10 +84,10 @@ public class CollectionTest {
         IntStream.range(0, count).forEach(index -> map.put(index, index));
         log.info("TreeMap add {} element cost {} ns.", count, System.nanoTime() - begin);
         begin = System.nanoTime();
-        IntStream.range(0, count).forEach(index -> map.get(index));
+        IntStream.range(0, count).forEach(map::get);
         log.info("TreeMap get {} element cost {} ns.", count, System.nanoTime() - begin);
         begin = System.nanoTime();
-        IntStream.range(0, count).forEach(index -> map.remove(index));
+        IntStream.range(0, count).forEach(map::remove);
         log.info("TreeMap remove {} element cost {} ns.", count, System.nanoTime() - begin);
         begin = System.nanoTime();
         map.subMap(10000, 90000);

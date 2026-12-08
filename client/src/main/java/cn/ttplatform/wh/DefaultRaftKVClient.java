@@ -268,6 +268,21 @@ public class DefaultRaftKVClient implements RaftKVClient, BlockingRaftKVClient,
         return get(key, unit.toMillis(timeout)).getSync(timeout, unit);
     }
 
+    /**
+     * Read the value held by the connected replica without following a
+     * follower redirect.  This is deliberately separate from the public
+     * linearizable GET API and is intended for diagnostics and recovery
+     * verification only.
+     */
+    public String getLocalSync(String key, long timeout, TimeUnit unit) {
+        GetCommand command = GetCommand.builder()
+            .id(newId())
+            .key(key)
+            .localOnly(true)
+            .build();
+        return this.<String>sendCommand(command, unit.toMillis(timeout)).getSync(timeout, unit);
+    }
+
     /** Blocking SDK spelling; retained separately from the legacy getSync API. */
     @Override
     public String get(String key, long timeout, TimeUnit unit) {
@@ -448,7 +463,6 @@ public class DefaultRaftKVClient implements RaftKVClient, BlockingRaftKVClient,
         return Math.max(1L, timeoutMs - elapsedMs);
     }
 
-    @SuppressWarnings("unchecked")
     private <T> ResponseFuture<T> sendCommand(
         cn.ttplatform.wh.cmd.Command command, long timeoutMs) {
 

@@ -9,8 +9,13 @@ services:
     ports:
       - "${RAFTKV_A_PORT:-6666}:6666"
       - "${RAFTKV_A_CONNECTOR_PORT:-6665}:6665"
+      - "${RAFTKV_A_DEBUG_PORT:-5005}:5005"
+    environment:
+      JAVA_DEBUG: "${RAFTKV_JAVA_DEBUG:-true}"
+      JAVA_DEBUG_PORT: "5005"
+      JAVA_DEBUG_SUSPEND: "${RAFTKV_JAVA_DEBUG_SUSPEND:-n}"
     volumes:
-      - raftkv_a_data:/data
+      - ./data/a:/data
       - ./docker/cluster/a.properties:/app/config/server.properties:ro
     restart: unless-stopped
     stop_grace_period: 30s
@@ -25,8 +30,13 @@ services:
     ports:
       - "${RAFTKV_B_PORT:-7777}:6666"
       - "${RAFTKV_B_CONNECTOR_PORT:-7776}:6665"
+      - "${RAFTKV_B_DEBUG_PORT:-5006}:5005"
+    environment:
+      JAVA_DEBUG: "${RAFTKV_JAVA_DEBUG:-true}"
+      JAVA_DEBUG_PORT: "5005"
+      JAVA_DEBUG_SUSPEND: "${RAFTKV_JAVA_DEBUG_SUSPEND:-n}"
     volumes:
-      - raftkv_b_data:/data
+      - ./data/b:/data
       - ./docker/cluster/b.properties:/app/config/server.properties:ro
     restart: unless-stopped
     stop_grace_period: 30s
@@ -41,13 +51,13 @@ services:
     ports:
       - "${RAFTKV_C_PORT:-8888}:6666"
       - "${RAFTKV_C_CONNECTOR_PORT:-8887}:6665"
+      - "${RAFTKV_C_DEBUG_PORT:-5007}:5005"
+    environment:
+      JAVA_DEBUG: "${RAFTKV_JAVA_DEBUG:-true}"
+      JAVA_DEBUG_PORT: "5005"
+      JAVA_DEBUG_SUSPEND: "${RAFTKV_JAVA_DEBUG_SUSPEND:-n}"
     volumes:
-      - raftkv_c_data:/data
+      - ./data/c:/data
       - ./docker/cluster/c.properties:/app/config/server.properties:ro
     restart: unless-stopped
     stop_grace_period: 30s
-
-volumes:
-  raftkv_a_data:
-  raftkv_b_data:
-  raftkv_c_data:

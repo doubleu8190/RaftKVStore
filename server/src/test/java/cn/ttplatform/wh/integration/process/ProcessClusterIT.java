@@ -75,7 +75,7 @@ public class ProcessClusterIT {
                     if (!node.isAlive()) {
                         continue;
                     }
-                    assertEquals(expected, read(node, key));
+                    assertEquals(expected, readLocal(node, key));
                 }
                 return;
             } catch (AssertionError | RuntimeException e) {
@@ -90,10 +90,10 @@ public class ProcessClusterIT {
             : lastError;
     }
 
-    private String read(ProcessCluster.ProcessNode node, String key) {
+    private String readLocal(ProcessCluster.ProcessNode node, String key) {
         try (DefaultRaftKVClient client = new DefaultRaftKVClient()) {
             client.connect("127.0.0.1", node.clientPort());
-            return client.getSync(key, 2, TimeUnit.SECONDS);
+            return client.getLocalSync(key, 2, TimeUnit.SECONDS);
         }
     }
 }

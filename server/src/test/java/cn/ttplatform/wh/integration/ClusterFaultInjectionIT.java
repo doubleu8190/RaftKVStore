@@ -7,21 +7,23 @@ import static cn.ttplatform.wh.integration.support.ClusterConditions.awaitAllSta
 import static cn.ttplatform.wh.integration.support.ClusterConditions.awaitExactlyOneLeader;
 import static cn.ttplatform.wh.integration.support.ClusterConditions.awaitPhase;
 import static cn.ttplatform.wh.integration.support.ClusterConditions.leader;
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertThrows;
-import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.*;
 
 import cn.ttplatform.wh.Node;
 import cn.ttplatform.wh.RaftKVClient;
 import cn.ttplatform.wh.DefaultRaftKVClient;
+import cn.ttplatform.wh.cmd.KeyValuePair;
+import cn.ttplatform.wh.data.log.Log;
 import cn.ttplatform.wh.group.FaultyTransport;
 import cn.ttplatform.wh.group.Phase;
 import cn.ttplatform.wh.support.ClientException;
 import cn.ttplatform.wh.integration.support.TestCluster;
+
 import java.time.Duration;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+
 import org.junit.After;
 import org.junit.Rule;
 import org.junit.Test;
@@ -56,23 +58,19 @@ public class ClusterFaultInjectionIT {
         transports.add(transport);
 
         transport.dropMessage(
-            leader.getSelfId(), isolatedFollower.getSelfId(), APPEND_LOG_ENTRIES);
+                leader.getSelfId(), isolatedFollower.getSelfId(), APPEND_LOG_ENTRIES);
 
         RaftKVClient client = new DefaultRaftKVClient();
-        client.connect("127.0.0.1", leader.getProperties().getPort());
-        try {
+        try (client) {
+            client.connect("127.0.0.1", leader.getProperties().getPort());
             assertTrue(client.setSync("lost-append", "value", 5, TimeUnit.SECONDS));
-        } finally {
-            client.close();
         }
 
-        transports.get(0).healAll();
+        transports.getFirst().healAll();
         RaftKVClient retryClient = new DefaultRaftKVClient();
-        retryClient.connect("127.0.0.1", leader.getProperties().getPort());
-        try {
+        try (retryClient) {
+            retryClient.connect("127.0.0.1", leader.getProperties().getPort());
             assertTrue(retryClient.setSync("lost-append", "value", 5, TimeUnit.SECONDS));
-        } finally {
-            retryClient.close();
         }
 
         awaitAllStateValues(nodes, "lost-append", "value", WAIT);
@@ -83,28 +81,23 @@ public class ClusterFaultInjectionIT {
     public void shouldStillCommitWhenResultMessagesAreDroppedThenHealed() {
         nodes = TestCluster.startThreeNodes(temporaryFolder.getRoot().toPath(), BASE_CLIENT_PORT, BASE_CONNECTOR_PORT);
         Node leader = awaitExactlyOneLeader(nodes, WAIT);
-        FaultyTransport transport = TestCluster.installFaultyTransport(leader);
+        Node droppedFollower = nodes.stream().filter(node -> node != leader).findFirst().orElseThrow();
+        FaultyTransport transport = TestCluster.installFaultyTransport(droppedFollower);
         transports.add(transport);
 
-        transport.dropMessage(leader.getSelfId(), "*", APPEND_LOG_ENTRIES_RESULT);
+        // AppendEntries results originate at the follower.  Installing the
+        // fault on the leader would never intercept this direction and would
+        // make the test pass without exercising a dropped response.
+        transport.dropMessage(droppedFollower.getSelfId(), leader.getSelfId(), APPEND_LOG_ENTRIES_RESULT);
         RaftKVClient client = new DefaultRaftKVClient();
-        client.connect("127.0.0.1", leader.getProperties().getPort());
-        try {
-            // The fault is installed after the initial No-Op replication has
-            // completed. Responses may already be in flight, so this test only
-            // requires eventual success after healing.
-            client.setSync("dropped-result", "value", 5, TimeUnit.SECONDS);
+        try (client) {
+            client.connect("127.0.0.1", leader.getProperties().getPort());
+            // The other follower still supplies a majority response, so the
+            // write must commit even while one follower's acknowledgements are
+            // permanently lost.
+            assertTrue(client.setSync("dropped-result", "value", 5, TimeUnit.SECONDS));
         } finally {
             transport.healAll();
-            client.close();
-        }
-
-        RaftKVClient retryClient = new DefaultRaftKVClient();
-        retryClient.connect("127.0.0.1", leader.getProperties().getPort());
-        try {
-            assertTrue(retryClient.setSync("dropped-result", "value", 5, TimeUnit.SECONDS));
-        } finally {
-            retryClient.close();
         }
         awaitAllStateValues(nodes, "dropped-result", "value", WAIT);
     }
@@ -118,15 +111,14 @@ public class ClusterFaultInjectionIT {
         transports.add(transport);
 
         transport.delayMessage(leader.getSelfId(), delayedFollower.getSelfId(), APPEND_LOG_ENTRIES,
-            50, TimeUnit.MILLISECONDS);
+                50, TimeUnit.MILLISECONDS);
 
         RaftKVClient client = new DefaultRaftKVClient();
-        client.connect("127.0.0.1", leader.getProperties().getPort());
-        try {
+        try (client) {
+            client.connect("127.0.0.1", leader.getProperties().getPort());
             assertTrue(client.setSync("delayed-append", "value", 5, TimeUnit.SECONDS));
         } finally {
             transport.healAll();
-            client.close();
         }
         awaitAllStateValues(nodes, "delayed-append", "value", WAIT);
     }
@@ -158,11 +150,9 @@ public class ClusterFaultInjectionIT {
         Node follower = nodes.stream().filter(node -> !node.isLeader()).findFirst().orElseThrow();
 
         RaftKVClient client = new DefaultRaftKVClient();
-        client.connect("127.0.0.1", follower.getProperties().getPort());
-        try {
+        try (client) {
+            client.connect("127.0.0.1", follower.getProperties().getPort());
             assertTrue(client.setSync("follower-write", "value", 5, TimeUnit.SECONDS));
-        } finally {
-            client.close();
         }
         awaitAllStateValues(nodes, "follower-write", "value", WAIT);
     }
@@ -172,21 +162,39 @@ public class ClusterFaultInjectionIT {
         nodes = TestCluster.startThreeNodes(temporaryFolder.getRoot().toPath(), BASE_CLIENT_PORT, BASE_CONNECTOR_PORT);
         Node oldLeader = awaitExactlyOneLeader(nodes, WAIT);
         transports.addAll(TestCluster.installFaultyTransports(nodes));
+        int conflictingIndex = oldLeader.getContext().getDataManager().getNextIndex();
+        int oldLeaderTerm = oldLeader.getTerm();
 
         Set<String> majorityIds = nodes.stream()
-            .filter(node -> node != oldLeader)
-            .map(Node::getSelfId)
-            .collect(java.util.stream.Collectors.toSet());
+                .filter(node -> node != oldLeader)
+                .map(Node::getSelfId)
+                .collect(java.util.stream.Collectors.toSet());
         TestCluster.partition(transports, Set.of(oldLeader.getSelfId()), majorityIds);
 
         RaftKVClient isolatedClient = new DefaultRaftKVClient();
-        isolatedClient.connect("127.0.0.1", oldLeader.getProperties().getPort());
-        try {
+        try (isolatedClient) {
+            isolatedClient.connect("127.0.0.1", oldLeader.getProperties().getPort());
             assertThrows(ClientException.class, () ->
-                isolatedClient.setSync("conflict-key", "old", 300, TimeUnit.MILLISECONDS));
-        } finally {
-            isolatedClient.close();
+                    isolatedClient.setSync("conflict-key", "old", 300, TimeUnit.MILLISECONDS));
         }
+
+        Log oldLog = null;
+        long appendDeadline = System.nanoTime() + WAIT.toNanos();
+        while (System.nanoTime() < appendDeadline) {
+            oldLog = oldLeader.getContext().getDataManager().getLog(conflictingIndex);
+            if (oldLog != null) {
+                break;
+            }
+            sleep(20);
+        }
+        assertNotNull("isolated write must append an uncommitted entry", oldLog);
+        assertEquals(Log.SET, oldLog.getType());
+        assertEquals("isolated write must use the old leader's term", oldLeaderTerm, oldLog.getTerm());
+        assertTrue("isolated write must remain uncommitted", oldLeader.getContext().getDataManager()
+                .getCommitIndex() < conflictingIndex);
+        KeyValuePair oldValue = oldLeader.getContext().getKvEntrySerializer()
+                .deserialize(oldLog.getCommand(), oldLog.getCommand().length);
+        assertEquals("old", oldValue.getValue());
 
         List<Node> majority = nodes.stream().filter(node -> node != oldLeader).toList();
         Node newLeader = awaitExactlyOneLeader(majority, WAIT);
@@ -201,6 +209,49 @@ public class ClusterFaultInjectionIT {
 
         transports.forEach(FaultyTransport::healAll);
         awaitAllStateValues(nodes, "conflict-key", "new", WAIT);
+
+        // The old leader must not merely expose the majority's state-machine
+        // value: its conflicting suffix must actually be replaced.  A new
+        // leader may first append a term no-op at conflictingIndex, so the
+        // replacement SET is allowed to occur at a later index.
+        long deadline = System.nanoTime() + WAIT.toNanos();
+        boolean foundNewValue = false;
+        boolean foundOldValue = true;
+        while (System.nanoTime() < deadline) {
+            foundOldValue = false;
+            foundNewValue = false;
+            int lastIndex = oldLeader.getContext().getDataManager().getIndexOfLastLog();
+            for (int index = conflictingIndex; index <= lastIndex; index++) {
+                Log candidate = oldLeader.getContext().getDataManager().getLog(index);
+                if (candidate == null || candidate.getType() != Log.SET) {
+                    continue;
+                }
+                KeyValuePair value = oldLeader.getContext().getKvEntrySerializer()
+                        .deserialize(candidate.getCommand(), candidate.getCommand().length);
+                if ("old".equals(value.getValue())) {
+                    foundOldValue = true;
+                }
+                if ("new".equals(value.getValue())) {
+                    foundNewValue = true;
+                }
+            }
+            if (foundNewValue && !foundOldValue) {
+                break;
+            }
+            sleep(20);
+        }
+        assertTrue("old leader's replacement entry was not replicated", foundNewValue);
+        assertFalse("old leader retained the conflicting uncommitted entry", foundOldValue);
+        assertTrue(oldLeader.getContext().getDataManager().getCommitIndex() >= conflictingIndex);
+    }
+
+    private static void sleep(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("fault-injection test was interrupted", e);
+        }
     }
 
     @Test
@@ -215,13 +266,13 @@ public class ClusterFaultInjectionIT {
         client.connect("127.0.0.1", leader.getProperties().getPort());
         try {
             assertThrows(ClientException.class, () ->
-                client.addNodeSync("D", "127.0.0.1", 19990, 19991, 300, TimeUnit.MILLISECONDS));
+                    client.addNodeSync("D", "127.0.0.1", 19990, 19991, 300, TimeUnit.MILLISECONDS));
             awaitPhase(leader, Phase.SYNCING, WAIT);
-            assertTrue(leader.getContext().getClusterChangeCommand() != null);
+            assertNotNull(leader.getContext().getClusterChangeCommand());
             assertThrows(ClientException.class, () ->
-                client.addNodeSync("E", "127.0.0.1", 19992, 19993, 2, TimeUnit.SECONDS));
+                    client.addNodeSync("E", "127.0.0.1", 19992, 19993, 2, TimeUnit.SECONDS));
             assertEquals(Phase.SYNCING, leader.getContext().currentPhase());
-            assertTrue(leader.getContext().getClusterChangeCommand() != null);
+            assertNotNull(leader.getContext().getClusterChangeCommand());
         } finally {
             client.close();
         }
@@ -236,12 +287,10 @@ public class ClusterFaultInjectionIT {
         transport.dropCommand("D", SYNCING);
 
         RaftKVClient client = new DefaultRaftKVClient();
-        client.connect("127.0.0.1", oldLeader.getProperties().getPort());
-        try {
+        try (client) {
+            client.connect("127.0.0.1", oldLeader.getProperties().getPort());
             assertThrows(ClientException.class, () ->
-                client.addNodeSync("D", "127.0.0.1", 19994, 19995, 300, TimeUnit.MILLISECONDS));
-        } finally {
-            client.close();
+                    client.addNodeSync("D", "127.0.0.1", 19994, 19995, 300, TimeUnit.MILLISECONDS));
         }
         awaitPhase(oldLeader, Phase.SYNCING, WAIT);
 

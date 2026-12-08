@@ -68,6 +68,18 @@ public class GetCommandSerializerTest {
     }
 
     @Test
+    public void preservesLocalOnlyFlag() {
+        GetCommand message = GetCommand.builder()
+            .id(UUID.randomUUID().toString())
+            .key("KEY")
+            .localOnly(true)
+            .build();
+        byte[] bytes = factory.serialize(message);
+        GetCommand decoded = (GetCommand) factory.deserialize(bytes, bytes.length);
+        Assert.assertTrue(decoded.isLocalOnly());
+    }
+
+    @Test
     public void testGetBytes() {
         GetCommand message = GetCommand.builder().id(UUID.randomUUID().toString()).key("KEY").build();
         UnpooledByteBufAllocator allocator = new UnpooledByteBufAllocator(true);

@@ -24,8 +24,16 @@ public class GetCommandHandler extends AbstractDistributableHandler {
     @Override
     public void doHandleInClusterMode(Distributable distributable) {
         int nextIndex = context.getDataManager().getNextIndex();
+        GetCommand command = (GetCommand) distributable;
+        if (command.isLocalOnly()) {
+            // This is intentionally a raw local diagnostic read.  Unlike the
+            // normal GET path it does not wait for the local commit index and
+            // does not redirect to the leader.
+            context.replyGetResult(command);
+            return;
+        }
         int key = nextIndex - 1;
-        context.addGetTasks(key, (GetCommand) distributable);
+        context.addGetTasks(key, command);
     }
 
     @Override
