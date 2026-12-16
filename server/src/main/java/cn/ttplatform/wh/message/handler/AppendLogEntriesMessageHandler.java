@@ -53,6 +53,7 @@ public class AppendLogEntriesMessageHandler extends AbstractDistributableHandler
         }
         Node node = context.getNode();
         String newLeaderId = message.getSourceId();
+        context.rememberLeaderEndpoint(newLeaderId, term);
         // 需要记录下当前的voteTo，避免因为网络分区的情况下给其他leader投票，出现重复投票的情况
         String voteTo = null;
         if (node.getTerm() == term) {
@@ -72,12 +73,16 @@ public class AppendLogEntriesMessageHandler extends AbstractDistributableHandler
         }
         if (checkIndexAndTermIfMatched) {
             log.debug("checkIndexAndTerm Matched");
-            if (!dataManager.pendingLogs(preLogIndex, message.getLogs())) {
+            int firstChangedIndex = dataManager.pendingLogs(preLogIndex, message.getLogs());
+            if (firstChangedIndex < 0) {
                 // A stale leader may carry a different entry at an index that
                 // is already committed locally.  Never overwrite committed
                 // state; report the conflict so the sender can discard the
                 // stale replication state.
                 return new AppendLogEntriesResultMessage(term, message.getLastIndex(), false);
+            }
+            if (firstChangedIndex > 0) {
+                context.updateConfigurationAfterAppend(firstChangedIndex, message.getLogs());
             }
             int indexOfLastNewEntry = message.getLastIndex();
             int newCommitIndex = Math.min(indexOfLastNewEntry, message.getLeaderCommitIndex());

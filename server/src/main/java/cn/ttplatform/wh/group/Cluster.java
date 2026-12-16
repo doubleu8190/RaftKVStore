@@ -82,8 +82,10 @@ public class Cluster {
         if (phase == Phase.STABLE) {
             return endpointMap.get(nodeId);
         }
-        Endpoint endpoint = endpointMap.get(nodeId);
-        return endpoint == null ? newConfigMap.get(nodeId) : endpoint;
+        if (phase == Phase.OLD_NEW || phase == Phase.NEW) {
+            return newConfigMap.getOrDefault(nodeId, endpointMap.get(nodeId));
+        }
+        return endpointMap.getOrDefault(nodeId, newConfigMap.get(nodeId));
     }
 
     public Endpoint findFromOldConfig(String nodeId) {
@@ -114,19 +116,33 @@ public class Cluster {
         return endpointMap.containsKey(nodeId);
     }
 
+    public boolean isVoter(String nodeId) {
+        return switch (phase) {
+            case STABLE, SYNCING -> inOldConfig(nodeId);
+            case OLD_NEW -> inOldConfig(nodeId) || inNewConfig(nodeId);
+            case NEW -> inNewConfig(nodeId);
+        };
+    }
+
+    public boolean hasVotingMajority(int oldVotes, int newVotes) {
+        boolean oldMajority = oldVotes > getOldConfigSize() / 2;
+        boolean newMajority = newVotes > getNewConfigSize() / 2;
+        return switch (phase) {
+            case STABLE, SYNCING -> oldMajority;
+            case OLD_NEW -> oldMajority && newMajority;
+            case NEW -> newMajority;
+        };
+    }
+
     public void exchangeConfig() {
-        // 能进入到这个方法里面的时候，代表需要用newConfigMap替换endpointMap了
         endpointMap.clear();
-        // 如果当前节点在newConfigMap中，那么就用newConfigMap替换endpointMap，否则代表当前节点是要下线的节点，那就需要清空endpointMap了
-        if (inNewConfig(selfId)) {
-            endpointMap.putAll(newConfigMap);
-        }
+        endpointMap.putAll(newConfigMap);
         newConfigMap.clear();
     }
 
     public boolean syncingCompleted() {
         for (Entry<String, Endpoint> entry : newConfigMap.entrySet()) {
-            if (!selfId.equals(entry.getKey()) && entry.getValue().getMatchIndex() < logSynCompleteState) {
+            if (!selfId.equals(entry.getKey()) && find(entry.getKey()).getMatchIndex() < logSynCompleteState) {
                 log.info("log syn is uncompleted, node is {}, logSynCompleteState is {}.", entry, logSynCompleteState);
                 return false;
             }
@@ -138,7 +154,7 @@ public class Cluster {
         List<Endpoint> result = new ArrayList<>();
         endpointMap.forEach((id, endpoint) -> {
             if (!selfId.equals(id)) {
-                result.add(endpoint);
+                result.add(find(id));
             }
         });
         if (phase != Phase.STABLE) {
@@ -169,7 +185,9 @@ public class Cluster {
         List<Endpoint> endpoints = new ArrayList<>(endpointMap.size());
         endpointMap.forEach((id, endpoint) -> {
             if (!selfId.equals(id)) {
-                endpoints.add(endpoint);
+                // An overlapping voter backs both sides with the same replication progress.
+                endpoints.add(endpointMap == this.endpointMap && phase == Phase.OLD_NEW
+                        ? newConfigMap.getOrDefault(id, endpoint) : endpoint);
             }
         });
         int quorumSize = endpointMap.size() / 2 + 1;
@@ -233,6 +251,10 @@ public class Cluster {
         newConfigMap.forEach((id, endpoint) -> newConfigs.add(endpoint.getMetaData()));
         OldNewConfig oldNewConfig = new OldNewConfig(oldConfigs, newConfigs);
         return oldNewConfigFactory.serialize(oldNewConfig);
+    }
+
+    public byte[] getStableConfigBytes() {
+        return newConfigFactory.serialize(new NewConfig(getAllEndpointMetaData()));
     }
 
     public byte[] getNewConfigBytes() {

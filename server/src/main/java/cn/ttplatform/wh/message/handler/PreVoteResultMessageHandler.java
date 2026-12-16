@@ -33,7 +33,8 @@ public class PreVoteResultMessageHandler extends AbstractDistributableHandler {
         PreVoteResultMessage message = (PreVoteResultMessage) distributable;
         Node node = context.getNode();
         boolean voted = message.isVoted();
-        if (!voted || !node.isFollower()) {
+        if (!voted || !node.isFollower() || !context.getCluster().isVoter(node.getSelfId())
+                || !context.getCluster().isVoter(message.getSourceId())) {
             return;
         }
         Follower role = (Follower) context.getNode().getRole();

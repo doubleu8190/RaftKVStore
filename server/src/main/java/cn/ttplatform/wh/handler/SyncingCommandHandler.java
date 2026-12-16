@@ -35,7 +35,7 @@ public class SyncingCommandHandler extends AbstractDistributableHandler {
         // command. That history is not part of the cluster being joined.
         context.getDataManager().resetForClusterBootstrap();
         context.getStateMachine().resetForClusterBootstrap();
-        String clusterInfo = cmd.getLeaderMetaData().toString() + " " + followerMetaData.toString();
+        String clusterInfo = cmd.getLeaderMetaData().toString();
         context.setProperty("clusterInfo", clusterInfo);
         context.setProperty("connectorHost", followerMetaData.getHost());
         context.setProperty("connectorPort", followerMetaData.getConnectorPort());

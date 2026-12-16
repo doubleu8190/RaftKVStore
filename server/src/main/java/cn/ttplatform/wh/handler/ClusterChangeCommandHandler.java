@@ -3,6 +3,7 @@ package cn.ttplatform.wh.handler;
 import cn.ttplatform.wh.GlobalContext;
 import cn.ttplatform.wh.cmd.ClusterChangeCommand;
 import cn.ttplatform.wh.cmd.RequestFailedCommand;
+import cn.ttplatform.wh.config.ServerProperties;
 import cn.ttplatform.wh.constant.DistributableType;
 import cn.ttplatform.wh.constant.ErrorMessage;
 import cn.ttplatform.wh.group.EndpointMetaData;
@@ -30,6 +31,11 @@ public class ClusterChangeCommandHandler extends AbstractDistributableHandler {
 
     @Override
     public void doHandleInSingleMode(Distributable distributable) {
+        ServerProperties properties = context.getProperties();
+        if (properties.getClusterInfo() == null || properties.getClusterInfo().isBlank()) {
+            properties.setClusterInfo(String.format("%s,%s,%d,%d", properties.getNodeId(),
+                    properties.getConnectorHost(), properties.getPort(), properties.getConnectorPort()));
+        }
         context.enterClusterMode();
         context.getNode().changeToLeader(context.getNode().getTerm());
         doHandleInClusterMode(distributable);

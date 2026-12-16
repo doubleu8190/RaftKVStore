@@ -13,6 +13,7 @@ import cn.ttplatform.wh.Node;
 import cn.ttplatform.wh.RaftKVClient;
 import cn.ttplatform.wh.DefaultRaftKVClient;
 import cn.ttplatform.wh.cmd.KeyValuePair;
+import cn.ttplatform.wh.data.DataManager;
 import cn.ttplatform.wh.data.log.Log;
 import cn.ttplatform.wh.group.FaultyTransport;
 import cn.ttplatform.wh.group.Phase;
@@ -215,15 +216,14 @@ public class ClusterFaultInjectionIT {
         // leader may first append a term no-op at conflictingIndex, so the
         // replacement SET is allowed to occur at a later index.
         long deadline = System.nanoTime() + WAIT.toNanos();
+        DataManager oldLeaderData = oldLeader.getContext().getDataManager();
         boolean foundNewValue = false;
         boolean foundOldValue = true;
         while (System.nanoTime() < deadline) {
             foundOldValue = false;
             foundNewValue = false;
-            int lastIndex = oldLeader.getContext().getDataManager().getIndexOfLastLog();
-            for (int index = conflictingIndex; index <= lastIndex; index++) {
-                Log candidate = oldLeader.getContext().getDataManager().getLog(index);
-                if (candidate == null || candidate.getType() != Log.SET) {
+            for (Log candidate : oldLeaderData.range(conflictingIndex, oldLeaderData.getIndexOfLastLog() + 1)) {
+                if (candidate.getType() != Log.SET) {
                     continue;
                 }
                 KeyValuePair value = oldLeader.getContext().getKvEntrySerializer()

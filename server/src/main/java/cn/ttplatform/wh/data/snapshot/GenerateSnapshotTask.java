@@ -16,11 +16,13 @@ public class GenerateSnapshotTask implements Runnable {
 
     private final GlobalContext context;
     private final int lastIncludeIndex;
+    private final Log configuration;
     private final SnapshotBuilder snapshotBuilder;
 
-    public GenerateSnapshotTask(GlobalContext context, int lastIncludeIndex) {
+    public GenerateSnapshotTask(GlobalContext context, int lastIncludeIndex, Log configuration) {
         this.context = context;
         this.lastIncludeIndex = lastIncludeIndex;
+        this.configuration = configuration;
         DataManager dataManager = context.getDataManager();
         this.snapshotBuilder = new SnapshotBuilder(context.getProperties().getBase(), context.getByteBufferPool(),
                 dataManager.getSnapshotFileMetadataRegion(), dataManager.getGeneratingSnapshotFileMetadataRegion());
@@ -55,6 +57,9 @@ public class GenerateSnapshotTask implements Runnable {
         try {
             int lastIncludeTerm = lastLog.getTerm();
             snapshotBuilder.setBaseInfo(lastIncludeIndex, lastIncludeTerm, context.getNode().getSelfId());
+            if (configuration != null) {
+                snapshotBuilder.append(Snapshot.configurationHeader(configuration));
+            }
             snapshotBuilder.append(snapshotData);
             dataManager.completeBuildingSnapshot(snapshotBuilder, lastIncludeTerm, lastIncludeIndex);
             log.info("generate snapshot that contains {} bytes lastIncludeIndex is {} and lastIncludeTerm is {}",

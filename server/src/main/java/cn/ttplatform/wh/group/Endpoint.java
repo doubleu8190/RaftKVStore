@@ -48,7 +48,8 @@ public class Endpoint implements Comparable<Endpoint> {
     public void resetReplicationState(int initLeftEdge, int initRightEdge) {
         this.quickMatchHelper = new QuickMatchHelper(initLeftEdge, initRightEdge);
         this.matchComplete = false;
-        this.matchIndex = initLeftEdge;
+        // The search lower bound does not confirm any replicated entry.
+        this.matchIndex = 0;
         this.nextIndex = initRightEdge;
 
         if (log.isDebugEnabled()) {

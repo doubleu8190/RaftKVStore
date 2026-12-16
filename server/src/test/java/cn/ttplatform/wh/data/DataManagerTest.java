@@ -52,6 +52,43 @@ public class DataManagerTest {
     }
 
     @Test
+    public void shouldReadPaddedSyncLogsAcrossSingleAndBatchAppends() throws Exception {
+        ServerProperties properties = new ServerProperties();
+        properties.setBase(temporaryFolder.newFolder("sync-range"));
+        properties.setSynLogFlush(true);
+        GlobalContext context = GlobalContext.builder().properties(properties)
+                .byteBufferPool(new DirectByteBufferPool(10, 1024, 4096)).build();
+        DataManager manager = new DataManager(context);
+        try {
+            byte[] singleCommand = {1};
+            byte[] batchCommand = {2, 3, 4};
+            manager.pendingLog(LogFactory.createEntry(Log.SET, 1, 0, singleCommand));
+            List<Log> batch = List.of(
+                    LogFactory.createEntry(Log.SET, 1, 2, batchCommand),
+                    LogFactory.createEntry(Log.NO_OP_TYPE, 1, 3, new byte[0]));
+            manager.pendingLogs(1, batch);
+
+            List<Log> logs = manager.range(1, 4);
+            Assert.assertEquals(List.of(1, 2, 3), logs.stream().map(Log::getIndex).toList());
+            Assert.assertArrayEquals(singleCommand, logs.getFirst().getCommand());
+            Assert.assertArrayEquals(batchCommand, logs.get(1).getCommand());
+            Assert.assertEquals(Log.NO_OP_TYPE, manager.getLog(3).getType());
+            Assert.assertEquals(2, manager.range(1, 3).size());
+
+            Assert.assertEquals(0, manager.pendingLogs(1, batch));
+            manager.advanceCommitIndex(2);
+            Log replacement = LogFactory.createEntry(Log.NO_OP_TYPE, 2, 3, new byte[0]);
+            Assert.assertEquals(3, manager.pendingLogs(1, List.of(batch.getFirst(), replacement)));
+            Assert.assertEquals(List.of(1, 1, 2), manager.range(1, 4).stream().map(Log::getTerm).toList());
+            Assert.assertEquals(-1, manager.pendingLogs(1, List.of(
+                    LogFactory.createEntry(Log.SET, 2, 2, batchCommand), replacement)));
+            Assert.assertEquals(List.of(1, 1, 2), manager.range(1, 4).stream().map(Log::getTerm).toList());
+        } finally {
+            manager.close();
+        }
+    }
+
+    @Test
     public void getIndexOfLastLog() {
         Assert.assertEquals(0, dataManager.getIndexOfLastLog());
     }
@@ -280,6 +317,7 @@ public class DataManagerTest {
         Assert.assertTrue(subTaskExecutor.awaitTermination(5, TimeUnit.SECONDS));
 
         Assert.assertEquals(2, manager.getLastIncludeIndex());
+        Assert.assertTrue(manager.range(1, 2).isEmpty());
         Assert.assertEquals(3, manager.getCommitIndex());
         Assert.assertEquals(3, manager.getIndexOfLastLog());
         Assert.assertNotNull(manager.getLog(3));

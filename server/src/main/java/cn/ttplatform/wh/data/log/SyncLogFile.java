@@ -36,14 +36,7 @@ public class SyncLogFile implements LogOperation {
         int length = LOG_HEADER_SIZE + contentLength;
         ByteBuffer byteBuffer = byteBufferPool.allocate(length);
         try {
-            byteBuffer.putInt(log.getIndex());
-            byteBuffer.putInt(log.getTerm());
-            byteBuffer.putInt(log.getType());
-            byteBuffer.putInt(contentLength);
-            if (command != null) {
-                byteBuffer.putInt(command.length);
-                byteBuffer.put(command);
-            }
+            writeEntry(byteBuffer, log, contentLength);
             fileOperator.append(offset, byteBuffer, length);
             logFileMetadataRegion.recordFileSize(offset + length);
             logFileMetadataRegion.recordLastIndex(log.getIndex());
@@ -71,16 +64,7 @@ public class SyncLogFile implements LogOperation {
         ByteBuffer byteBuffer = byteBufferPool.allocate(contentLength);
         try {
             for (int i = 0; i < logs.size(); i++) {
-                Log log = logs.get(i);
-                byteBuffer.putInt(log.getIndex());
-                byteBuffer.putInt(log.getTerm());
-                byteBuffer.putInt(log.getType());
-                byteBuffer.putInt(contentLengths[i]);
-                byte[] command = log.getCommand();
-                if (command != null) {
-                    byteBuffer.putInt(command.length);
-                    byteBuffer.put(command);
-                }
+                writeEntry(byteBuffer, logs.get(i), contentLengths[i]);
             }
             fileOperator.append(base, byteBuffer, contentLength);
             logFileMetadataRegion.recordFileSize(offset);
@@ -90,6 +74,22 @@ public class SyncLogFile implements LogOperation {
             byteBufferPool.recycle(byteBuffer);
         }
         return offsets;
+    }
+
+    private void writeEntry(ByteBuffer buffer, Log log, int contentLength) {
+        buffer.putInt(log.getIndex());
+        buffer.putInt(log.getTerm());
+        buffer.putInt(log.getType());
+        buffer.putInt(contentLength);
+        byte[] command = log.getCommand();
+        if (command != null) {
+            int contentEnd = buffer.position() + contentLength;
+            buffer.putInt(command.length);
+            buffer.put(command);
+            while (buffer.position() < contentEnd) {
+                buffer.put((byte) 0);
+            }
+        }
     }
 
     @Override
@@ -124,23 +124,7 @@ public class SyncLogFile implements LogOperation {
         ByteBuffer byteBuffer = byteBufferPool.allocate(readLength);
         try {
             fileOperator.readBytes(start, byteBuffer, readLength);
-            // Convert a byte array to {@link Log}
-            // index[0-3]
-            int index = byteBuffer.getInt();
-            // term[4-7]
-            int term = byteBuffer.getInt();
-            // type[8,11]
-            int type = byteBuffer.getInt();
-            // contentLength[12,15]
-            // cmd[16,content.length]
-            int contentLength = byteBuffer.getInt();
-            byte[] cmd = null;
-            if (contentLength > 0) {
-                int cmdLength = byteBuffer.getInt();
-                cmd = new byte[cmdLength];
-                byteBuffer.get(cmd, 0, cmdLength);
-            }
-            return LogFactory.createEntry(type, term, index, cmd);
+            return readEntry(byteBuffer);
         } finally {
             byteBufferPool.recycle(byteBuffer);
         }
@@ -152,24 +136,27 @@ public class SyncLogFile implements LogOperation {
         ByteBuffer byteBuffer = byteBufferPool.allocate(size);
         try {
             fileOperator.readBytes(start, byteBuffer, size);
-            int offset = 0;
-            while (offset < size) {
-                int index = byteBuffer.getInt();
-                int term = byteBuffer.getInt();
-                int type = byteBuffer.getInt();
-                int contentLength = byteBuffer.getInt();
-                byte[] cmd = null;
-                if (contentLength > 0) {
-                    int cmdLength = byteBuffer.getInt();
-                    cmd = new byte[cmdLength];
-                    byteBuffer.get(cmd, 0, cmdLength);
-                }
-                offset += (contentLength + LOG_HEADER_SIZE);
-                res.add(LogFactory.createEntry(type, term, index, cmd));
+            while (byteBuffer.hasRemaining()) {
+                res.add(readEntry(byteBuffer));
             }
         } finally {
             byteBufferPool.recycle(byteBuffer);
         }
+    }
+
+    private Log readEntry(ByteBuffer buffer) {
+        int index = buffer.getInt();
+        int term = buffer.getInt();
+        int type = buffer.getInt();
+        int contentLength = buffer.getInt();
+        byte[] command = null;
+        if (contentLength > 0) {
+            int contentEnd = buffer.position() + contentLength;
+            command = new byte[buffer.getInt()];
+            buffer.get(command);
+            buffer.position(contentEnd);
+        }
+        return LogFactory.createEntry(type, term, index, command);
     }
 
     @Override

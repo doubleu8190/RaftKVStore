@@ -48,7 +48,7 @@ public class RequestVoteResultMessageHandler extends AbstractDistributableHandle
             log.debug("term[{}] < currentTerm[{}], ignore stale vote result.", term, currentTerm);
             return;
         }
-        if (node.isCandidate() && voted) {
+        if (node.isCandidate() && voted && context.getCluster().isVoter(message.getSourceId())) {
             Candidate candidate = (Candidate) node.getRole();
             if (checkVoteCounts(message, candidate)) {
                 node.changeToLeader(currentTerm);

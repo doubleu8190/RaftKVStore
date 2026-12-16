@@ -414,15 +414,14 @@ public class DataManager {
      * the entries first, retain an identical prefix, and only truncate when a
      * real conflict is found.</p>
      *
-     * @return {@code false} when the request conflicts with a committed entry
-     *         and therefore must be rejected by the follower
+     * @return the first changed index, zero for an unchanged log, or -1 for a committed conflict
      */
-    public boolean pendingLogs(int index, List<Log> entries) {
+    public int pendingLogs(int index, List<Log> entries) {
         // A heartbeat has no entries and must not truncate the follower's
         // suffix. A delayed or duplicated heartbeat may carry a prevLogIndex
         // older than the follower's commitIndex.
         if (entries == null || entries.isEmpty()) {
-            return true;
+            return 0;
         }
         int expectedIndex = index + 1;
         for (Log log : entries) {
@@ -433,27 +432,27 @@ public class DataManager {
             expectedIndex++;
         }
 
-        int firstConflictingPosition = -1;
-        for (int position = 0; position < entries.size(); position++) {
-            Log incoming = entries.get(position);
-            Log existing = getLog(incoming.getIndex());
-            if (existing == null || existing.getTerm() != incoming.getTerm()) {
-                firstConflictingPosition = position;
+        List<Log> existingLogs = range(index + 1, expectedIndex);
+        int firstConflictingPosition = 0;
+        for (Log existing : existingLogs) {
+            Log incoming = entries.get(firstConflictingPosition);
+            if (existing.getIndex() != incoming.getIndex() || existing.getTerm() != incoming.getTerm()) {
                 break;
             }
+            firstConflictingPosition++;
         }
 
         // The entire request is already present.  Keep any local suffix and
         // do not rewrite the log merely because prevLogIndex is old.
-        if (firstConflictingPosition < 0) {
-            return true;
+        if (firstConflictingPosition == entries.size()) {
+            return 0;
         }
 
         Log firstConflictingLog = entries.get(firstConflictingPosition);
         if (firstConflictingLog.getIndex() <= commitIndex) {
             logger.warn("reject AppendEntries conflict at committed index[{}], commitIndex[{}]",
                     firstConflictingLog.getIndex(), commitIndex);
-            return false;
+            return -1;
         }
 
         removeAfter(firstConflictingLog.getIndex() - 1);
@@ -464,7 +463,7 @@ public class DataManager {
         logFileMetadataRegion.force();
         nextIndex = suffix.get(suffix.size() - 1).getIndex() + 1;
         logger.debug("update nextIndex[{}]", nextIndex);
-        return true;
+        return firstConflictingLog.getIndex();
     }
 
     private void appendDurably(Log log) {
@@ -932,13 +931,12 @@ public class DataManager {
             logger.debug("log collection is empty.");
             return Collections.emptyList();
         }
-        int lastIndex = getIndexOfLastLog();
-        if (from >= to || from > lastIndex) {
-            logger.debug("invalid from[{}] and to[{}], lastIndex[{}]", from, to, lastIndex);
+        from = Math.max(logIndexOperation.getMinIndex(), from);
+        to = Math.min(to, getIndexOfLastLog() + 1);
+        if (from >= to) {
+            logger.debug("empty log range from[{}] to[{}]", from, to);
             return Collections.emptyList();
         }
-        from = Math.max(logIndexOperation.getMinIndex(), from);
-        to = Math.min(to, lastIndex + 1);
         logger.debug("sublist from {} to {}", from, to);
         List<Log> res = new ArrayList<>(to - from);
         int maxLogIndex = logIndexOperation.getMaxIndex();

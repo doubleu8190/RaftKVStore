@@ -4,6 +4,7 @@ import cn.ttplatform.wh.config.RunMode;
 import cn.ttplatform.wh.config.ServerProperties;
 import cn.ttplatform.wh.data.log.Log;
 import cn.ttplatform.wh.exception.OperateFileException;
+import cn.ttplatform.wh.group.Connector;
 import cn.ttplatform.wh.role.*;
 import lombok.Getter;
 import lombok.Setter;
@@ -34,7 +35,7 @@ public class Node {
     private final ServerProperties properties;
     private final GlobalContext context;
     private final NodeState nodeState;
-    private boolean start;
+    private volatile boolean start;
     private final Server server;
 
     public Node(ServerProperties properties) {
@@ -48,14 +49,19 @@ public class Node {
     }
 
     public synchronized void start() {
-        if (!start) {
+        if (start) {
+            return;
+        }
+        try {
             if (mode == RunMode.SINGLETON) {
                 startInSingleMode();
             } else {
                 startInClusterMode();
             }
+        } catch (RuntimeException e) {
+            start = false;
+            throw e;
         }
-        start = true;
     }
 
     public synchronized void stop() {
@@ -78,19 +84,23 @@ public class Node {
             context.getDataManager().advanceCommitIndex(index);
             context.advanceLastApplied(index);
         }
+        start = true;
         this.server.listen();
         log.info("mode is singleton");
     }
 
     private void startInClusterMode() {
-        context.enableClusterComponent();
-        this.role = Follower.builder()
-                .scheduledFuture(context.electionTimeoutTask())
+        Connector connector = context.enableClusterComponent();
+        Follower follower = Follower.builder()
                 .term(nodeState.getCurrentTerm())
                 .voteTo(nodeState.getVoteTo())
                 .preVoteCounts(1)
                 .build();
+        this.role = follower;
         context.recoverCommittedLogs();
+        start = true;
+        follower.setScheduledFuture(context.electionTimeoutTask());
+        context.listenClusterConnector(connector);
         this.server.listen();
         log.info("mode is cluster");
     }
@@ -114,7 +124,7 @@ public class Node {
     private int getVoteCounts(int oldVoteCounts, int newVoteCounts) {
         switch (context.getCluster().getPhase()) {
             case NEW:
-                return newVoteCounts;
+                return newVoteCounts << 16;
             case OLD_NEW:
                 return oldVoteCounts | (newVoteCounts << 16);
             default:
@@ -126,6 +136,9 @@ public class Node {
                                  long lastHeartBeat) {
         if (!start || context.isClosed()) {
             return;
+        }
+        if (isLeader()) {
+            context.cancelUnloggedMembershipChange();
         }
         int voteCounts = getVoteCounts(oldVoteCounts, newVoteCounts);
         Follower follower;
@@ -201,16 +214,7 @@ public class Node {
         this.role = leader;
         int index = context.pendingLog(Log.NO_OP_TYPE, new byte[0]);
         context.getCluster().resetReplicationStates(context.getDataManager().getLastIncludeIndex() + 1, index);
-        // If the previous leader committed C_old,new and then failed before
-        // C_new, this node may still be in OLD_NEW after replaying the
-        // committed prefix. Its in-memory phase alone is not enough: a node
-        // that was in OLD_NEW while the joint entry was still uncommitted must
-        // not assume the entry was committed. Only continue when the last
-        // committed entry is actually C_old,new.
-        if (context.currentPhase() == cn.ttplatform.wh.group.Phase.OLD_NEW
-                && context.hasCommittedLogType(Log.OLD_NEW)) {
-            context.enterNewPhase();
-        }
+        context.advanceMembershipChange();
         leader.setScheduledFuture(context.logReplicationTask(true));
         if (log.isInfoEnabled()) {
             log.info("node[{}] become leader in term[{}]", selfId, term);

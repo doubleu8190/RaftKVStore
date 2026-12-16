@@ -59,7 +59,8 @@ public class InstallSnapshotMessageHandler extends AbstractDistributableHandler 
 
     private InstallSnapshotResultMessage installSnapshot(InstallSnapshotMessage message,
                                                          java.util.function.Consumer<InstallSnapshotResultMessage> deferredResult) {
-        context.getNode().changeToFollower(message.getTerm(), null, null, 0, 0, System.currentTimeMillis());
+        context.rememberLeaderEndpoint(message.getSourceId(), message.getTerm());
+        context.getNode().changeToFollower(message.getTerm(), message.getSourceId(), null, 0, 0, System.currentTimeMillis());
         if (context.getDataManager().isInstalledSnapshot(message)) {
             // The previous final-chunk response may have been lost.  The
             // snapshot is already active, so acknowledge the retry without
