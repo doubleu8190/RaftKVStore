@@ -53,6 +53,7 @@ public class RoleCache {
         follower.setPreVoteCounts(0);
         follower.setVoteTo(null);
         follower.setLastHeartBeat(0L);
+        follower.setElectionDeadline(0L);
     }
 
     public Leader getLeader() {

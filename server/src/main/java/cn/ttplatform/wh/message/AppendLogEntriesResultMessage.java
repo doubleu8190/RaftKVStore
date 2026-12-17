@@ -25,6 +25,7 @@ public class AppendLogEntriesResultMessage extends AbstractMessage{
     private boolean success;
     private int nextIndexHint;
     private int readRound;
+    private boolean readProbe;
 
     @Override
     public int getType() {

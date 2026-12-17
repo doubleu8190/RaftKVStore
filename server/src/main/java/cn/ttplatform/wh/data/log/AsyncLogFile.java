@@ -28,40 +28,48 @@ public class AsyncLogFile implements LogOperation {
     @Override
     public long append(Log log) {
         long offset = logFileMetadataRegion.getFileSize();
-        long fileSize = append0(offset, log);
-        logFileMetadataRegion.recordFileSize(fileSize);
+        byte[] command = log.getCommand();
+        int contentLength = calContentLength(command);
+        byte[] entry = new byte[LOG_HEADER_SIZE + contentLength];
+        writeEntry(entry, 0, log, command, contentLength);
+        fileOperator.appendBytes(offset, entry);
+        logFileMetadataRegion.recordFileSize(offset + entry.length);
         logFileMetadataRegion.recordLastIndex(log.getIndex());
         return offset;
     }
 
-    private long append0(long offset, Log log) {
-        fileOperator.appendInt(offset, log.getIndex());
-        offset += 4;
-        fileOperator.appendInt(offset, log.getTerm());
-        offset += 4;
-        fileOperator.appendInt(offset, log.getType());
-        offset += 4;
-        byte[] command = log.getCommand();
-        int contentLength = calContentLength(command);
-        fileOperator.appendInt(offset, contentLength);
-        offset += 4;
+    private int writeEntry(byte[] target, int position, Log log, byte[] command, int contentLength) {
+        ByteBuffer buffer = ByteBuffer.wrap(target, position, LOG_HEADER_SIZE + contentLength);
+        buffer.putInt(log.getIndex());
+        buffer.putInt(log.getTerm());
+        buffer.putInt(log.getType());
+        buffer.putInt(contentLength);
         if (command != null) {
-            fileOperator.appendInt(offset, command.length);
-            fileOperator.appendBytes(offset + 4, command);
-            offset += contentLength;
+            buffer.putInt(command.length);
+            buffer.put(command);
         }
-        return offset;
+        return position + LOG_HEADER_SIZE + contentLength;
     }
 
     @Override
     public long[] append(List<Log> logs) {
         long[] offsets = new long[logs.size()];
-        long fileSize = logFileMetadataRegion.getFileSize();
+        int totalLength = 0;
         for (int i = 0; i < logs.size(); i++) {
-            offsets[i] = fileSize;
-            fileSize = append0(fileSize, logs.get(i));
+            totalLength += LOG_HEADER_SIZE + calContentLength(logs.get(i).getCommand());
         }
-        logFileMetadataRegion.recordFileSize(fileSize);
+        long base = logFileMetadataRegion.getFileSize();
+        byte[] entries = new byte[totalLength];
+        int position = 0;
+        for (int i = 0; i < logs.size(); i++) {
+            Log log = logs.get(i);
+            offsets[i] = base + position;
+            byte[] command = log.getCommand();
+            int contentLength = calContentLength(command);
+            position = writeEntry(entries, position, log, command, contentLength);
+        }
+        fileOperator.appendBytes(base, entries);
+        logFileMetadataRegion.recordFileSize(base + totalLength);
         logFileMetadataRegion.recordLastIndex(logs.getLast().getIndex());
         return offsets;
     }
@@ -75,48 +83,48 @@ public class AsyncLogFile implements LogOperation {
 
     @Override
     public Log getLog(long start, long end) {
-        int index = fileOperator.getInt(start);
-        start += 4;
-        int term = fileOperator.getInt(start);
-        start += 4;
-        int type = fileOperator.getInt(start);
-        start += 4;
-        int contentLength = fileOperator.getInt(start);
-        start += 4;
+        byte[] header = new byte[LOG_HEADER_SIZE];
+        fileOperator.get(start, header);
+        ByteBuffer input = ByteBuffer.wrap(header);
+        int index = input.getInt();
+        int term = input.getInt();
+        int type = input.getInt();
+        int contentLength = input.getInt();
         byte[] cmd = null;
         if (contentLength > 0) {
-            int cmdLength = fileOperator.getInt(start);
+            byte[] content = new byte[contentLength];
+            fileOperator.get(start + LOG_HEADER_SIZE, content);
+            ByteBuffer contentBuffer = ByteBuffer.wrap(content);
+            int cmdLength = contentBuffer.getInt();
             cmd = new byte[cmdLength];
-            fileOperator.get(start + 4, cmd);
+            contentBuffer.get(cmd);
         }
         return LogFactory.createEntry(type, term, index, cmd);
     }
 
     @Override
     public void loadLogsIntoList(long start, long end, List<Log> res) {
-        int index;
-        int term;
-        int type;
-        int contentLength;
-        int cmdLength;
-        byte[] cmd;
-        while (start < end) {
-            index = fileOperator.getInt(start);
-            start += 4;
-            term = fileOperator.getInt(start);
-            start += 4;
-            type = fileOperator.getInt(start);
-            start += 4;
-            contentLength = fileOperator.getInt(start);
-            start += 4;
+        int length = (int) (end - start);
+        if (length <= 0) {
+            return;
+        }
+        byte[] data = new byte[length];
+        fileOperator.get(start, data);
+        ByteBuffer input = ByteBuffer.wrap(data);
+        while (input.remaining() >= LOG_HEADER_SIZE) {
+            int index = input.getInt();
+            int term = input.getInt();
+            int type = input.getInt();
+            int contentLength = input.getInt();
+            byte[] cmd = null;
             if (contentLength == 0) {
                 cmd = null;
             } else {
-                cmdLength = fileOperator.getInt(start);
+                int cmdLength = input.getInt();
                 cmd = new byte[cmdLength];
-                fileOperator.get(start + 4, cmd);
+                input.get(cmd);
+                input.position(input.position() + contentLength - Integer.BYTES - cmdLength);
             }
-            start += contentLength;
             res.add(LogFactory.createEntry(type, term, index, cmd));
         }
     }

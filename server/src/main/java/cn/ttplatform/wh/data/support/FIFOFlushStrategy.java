@@ -47,6 +47,11 @@ public class FIFOFlushStrategy implements FlushStrategy {
     }
 
     @Override
+    public void remove(AsyncFileOperator.Block block) {
+        queue.remove(block);
+    }
+
+    @Override
     public void synFlushAll() {
         shutdown = true;
         while (!queue.isEmpty()) {

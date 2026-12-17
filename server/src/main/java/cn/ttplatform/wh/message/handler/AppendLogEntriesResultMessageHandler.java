@@ -63,6 +63,13 @@ public class AppendLogEntriesResultMessageHandler extends AbstractDistributableH
             return;
         }
         boolean readAcknowledged = message.getReadRound() > 0;
+        if (message.isReadProbe()) {
+            if (message.isSuccess() && readAcknowledged) {
+                endpoint.setLastReadRound(Math.max(endpoint.getLastReadRound(), message.getReadRound()));
+                context.tryConfirmReads();
+            }
+            return;
+        }
         if (readAcknowledged) {
             endpoint.setLastReadRound(Math.max(endpoint.getLastReadRound(), message.getReadRound()));
         }
@@ -106,9 +113,9 @@ public class AppendLogEntriesResultMessageHandler extends AbstractDistributableH
         }
         if (doReplication) {
             context.doLogReplication(endpoint, currentTerm);
-        }
-        if (readAcknowledged) {
-            context.tryConfirmReads();
+        } else if (message.isSuccess()
+                && endpoint.getNextIndex() <= context.getDataManager().getIndexOfLastLog()) {
+            context.doLogReplication(endpoint, currentTerm);
         }
     }
 

@@ -3,6 +3,7 @@ package cn.ttplatform.wh.data;
 import static cn.ttplatform.wh.data.FileConstant.METADATA_FILE_NAME;
 
 import cn.ttplatform.wh.GlobalContext;
+import cn.ttplatform.wh.cmd.KeyValuePair;
 import cn.ttplatform.wh.config.ServerProperties;
 import cn.ttplatform.wh.data.index.AsyncLogIndexFile;
 import cn.ttplatform.wh.data.index.LogIndex;
@@ -36,7 +37,9 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.RejectedExecutionException;
 
@@ -54,6 +57,8 @@ public class DataManager {
      * Maximum number of bytes that can be read at a time. Must be a multiple of 20.
      */
     public static final int MAX_CHUNK_SIZE = 20 * 1024 * 1024;
+    private static final int MIN_RECENT_LOG_CACHE_SIZE = 2048;
+    private static final int MAX_RECENT_LOG_CACHE_SIZE = 65536;
     private final Logger logger = LoggerFactory.getLogger(DataManager.class);
     private final Pool<ByteBuffer> byteBufferPool;
     private final Pool<ByteBuffer> fixedByteBufferPool;
@@ -63,6 +68,8 @@ public class DataManager {
     private LogOperation logOperation;
     private final LogFileMetadataRegion logFileMetadataRegion;
     private final LogFileMetadataRegion generatingLogFileMetadataRegion;
+    private final Map<Integer, RecentLog> recentLogs;
+    private boolean logMetadataDirty;
 
     private Snapshot snapshot;
     @Getter
@@ -90,6 +97,14 @@ public class DataManager {
 
         this.byteBufferPool = context.getByteBufferPool();
         this.fixedByteBufferPool = new FixedSizeDirectByteBufferPool(properties.getBlockCacheSize(), properties.getBlockSize());
+        int recentCapacity = Math.min(MAX_RECENT_LOG_CACHE_SIZE,
+                Math.max(MIN_RECENT_LOG_CACHE_SIZE, properties.getMaxTransferLogs() + 128));
+        this.recentLogs = new LinkedHashMap<>((int) (recentCapacity / 0.75f) + 1, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<Integer, RecentLog> eldest) {
+                return size() > recentCapacity;
+            }
+        };
 
         this.base = properties.getBase();
         File metaFile = new File(base, METADATA_FILE_NAME);
@@ -366,7 +381,9 @@ public class DataManager {
         commitIndex = 0;
         logFileMetadataRegion.recordCommitIndex(0);
         logFileMetadataRegion.force();
+        logMetadataDirty = false;
         removeAfter(0);
+        recentLogs.clear();
         context.discardPendingCommands(0);
         nextIndex = 1;
     }
@@ -398,8 +415,20 @@ public class DataManager {
     }
 
     public int pendingLog(Log log) {
+        return pendingLog(log, null);
+    }
+
+    public int pendingLog(Log log, KeyValuePair keyValue) {
+        return pendingLog(log, keyValue, true);
+    }
+
+    public int pendingLogDeferred(Log log, KeyValuePair keyValue) {
+        return pendingLog(log, keyValue, false);
+    }
+
+    private int pendingLog(Log log, KeyValuePair keyValue, boolean forceMetadata) {
         log.setIndex(nextIndex);
-        appendDurably(log);
+        appendDurably(log, keyValue, forceMetadata);
         nextIndex++;
         return log.getIndex();
     }
@@ -417,6 +446,12 @@ public class DataManager {
      * @return the first changed index, zero for an unchanged log, or -1 for a committed conflict
      */
     public int pendingLogs(int index, List<Log> entries) {
+        int firstChanged = pendingLogsDeferred(index, entries);
+        flushLogMetadata();
+        return firstChanged;
+    }
+
+    public int pendingLogsDeferred(int index, List<Log> entries) {
         // A heartbeat has no entries and must not truncate the follower's
         // suffix. A delayed or duplicated heartbeat may carry a prevLogIndex
         // older than the follower's commitIndex.
@@ -463,13 +498,16 @@ public class DataManager {
         long[] offsets = logOperation.append(suffix);
         logIndexOperation.append(suffix, offsets);
         logFileMetadataRegion.recordLastIndex(suffix.get(suffix.size() - 1).getIndex());
-        logFileMetadataRegion.force();
+        markLogMetadataDirty();
+        for (Log entry : suffix) {
+            rememberLog(entry, null);
+        }
         nextIndex = suffix.get(suffix.size() - 1).getIndex() + 1;
         logger.debug("update nextIndex[{}]", nextIndex);
         return firstConflictingLog.getIndex();
     }
 
-    private void appendDurably(Log log) {
+    private void appendDurably(Log log, KeyValuePair keyValue, boolean forceMetadata) {
         int expectedIndex = getIndexOfLastLog() + 1;
         if (log.getIndex() != expectedIndex) {
             throw new IncorrectLogIndexNumberException(
@@ -478,7 +516,23 @@ public class DataManager {
         long offset = logOperation.append(log);
         logIndexOperation.append(log, offset);
         logFileMetadataRegion.recordLastIndex(log.getIndex());
+        markLogMetadataDirty();
+        rememberLog(log, keyValue);
+        if (forceMetadata) {
+            flushLogMetadata();
+        }
+    }
+
+    public void flushLogMetadata() {
+        if (!logMetadataDirty) {
+            return;
+        }
         logFileMetadataRegion.force();
+        logMetadataDirty = false;
+    }
+
+    private void markLogMetadataDirty() {
+        logMetadataDirty = true;
     }
 
     private void removeAfter(int index) {
@@ -490,12 +544,14 @@ public class DataManager {
         }
         logger.warn("remove logs that index > {}.", index);
         int maxLogIndex = logIndexOperation.getMaxIndex();
+        invalidateRecentLogsAfter(index);
         if (index <= maxLogIndex) {
             long logOffset = logIndexOperation.getLogOffset(index + 1);
             logOperation.removeAfter(logOffset);
             logIndexOperation.removeAfter(index);
             logFileMetadataRegion.recordLastIndex(index);
-            logFileMetadataRegion.force();
+            markLogMetadataDirty();
+            flushLogMetadata();
         }
         nextIndex = index + 1;
     }
@@ -577,6 +633,11 @@ public class DataManager {
      * @param newCommitIndex commitIndex
      */
     public void advanceCommitIndex(int newCommitIndex) {
+        advanceCommitIndexDeferred(newCommitIndex);
+        flushLogMetadata();
+    }
+
+    public void advanceCommitIndexDeferred(int newCommitIndex) {
         if (newCommitIndex <= commitIndex) {
             return;
         }
@@ -585,8 +646,8 @@ public class DataManager {
         }
         commitIndex = newCommitIndex;
         logFileMetadataRegion.recordCommitIndex(newCommitIndex);
-        logFileMetadataRegion.force();
-        logger.info("commitIndex {}", commitIndex);
+        markLogMetadataDirty();
+        logger.debug("commitIndex {}", commitIndex);
     }
 
     /**
@@ -831,6 +892,8 @@ public class DataManager {
                 nextIndex = resultingLastIndex + 1;
                 this.logIndexOperation = newLogIndexOperation;
                 commitIndex = resultingCommitIndex;
+                recentLogs.clear();
+                logMetadataDirty = false;
                 closeOperation(oldLogOperation::close);
                 closeOperation(oldLogIndexOperation::close);
                 Snapshot oldSnapshot = this.snapshot;
@@ -962,7 +1025,35 @@ public class DataManager {
             logger.debug("index[{}] > maxEntryIndex[{}].", index, maxLogIndex);
             return null;
         }
+        RecentLog recent = recentLogs.get(index);
+        if (recent != null && recent.log().getIndex() == index) {
+            return recent.log();
+        }
         return logOperation.getLog(logIndexOperation.getLogOffset(index), logIndexOperation.getLogOffset(index + 1));
+    }
+
+    public KeyValuePair getCachedKeyValuePair(Log log) {
+        RecentLog recent = recentLogs.get(log.getIndex());
+        if (recent != null && recent.log() == log) {
+            return recent.keyValue();
+        }
+        return null;
+    }
+
+    private void rememberLog(Log log, KeyValuePair keyValue) {
+        recentLogs.put(log.getIndex(), new RecentLog(log, keyValue));
+    }
+
+    private boolean isRecentLog(int index) {
+        RecentLog recent = recentLogs.get(index);
+        return recent != null && recent.log().getIndex() == index;
+    }
+
+    private void invalidateRecentLogsAfter(int index) {
+        recentLogs.keySet().removeIf(cachedIndex -> cachedIndex > index);
+    }
+
+    private record RecentLog(Log log, KeyValuePair keyValue) {
     }
 
     /**
@@ -990,23 +1081,45 @@ public class DataManager {
         if (from > maxLogIndex) {
             return Collections.emptyList();
         }
+        int cursor = from;
+        while (cursor < to) {
+            RecentLog recent = recentLogs.get(cursor);
+            if (recent != null && recent.log().getIndex() == cursor) {
+                res.add(recent.log());
+                cursor++;
+                continue;
+            }
+            int runStart = cursor;
+            while (cursor < to && !isRecentLog(cursor)) {
+                cursor++;
+            }
+            int runEnd = Math.min(cursor, maxLogIndex + 1);
+            if (runStart < runEnd && !loadRangeFromFile(runStart, runEnd, res)) {
+                return Collections.emptyList();
+            }
+        }
+        return res;
+    }
+
+    private boolean loadRangeFromFile(int from, int to, List<Log> res) {
         long start = logIndexOperation.getLogOffset(from);
         if (start == -1L) {
             logger.debug("can't find logIndex at index[{}]", from);
-            return Collections.emptyList();
+            return false;
         }
         long end;
+        int maxLogIndex = logIndexOperation.getMaxIndex();
         if (to <= maxLogIndex) {
             end = logIndexOperation.getLogOffset(to);
             if (end == -1L) {
                 logger.debug("can't find logIndex at index[{}]", to);
-                return Collections.emptyList();
+                return false;
             }
         } else {
             end = logOperation.size();
         }
         logOperation.loadLogsIntoList(start, end, res);
-        return res;
+        return true;
     }
 
     public ByteBuffer getSnapshotData() {

@@ -17,27 +17,77 @@ public class PriorityFlushStrategy implements FlushStrategy {
     private volatile boolean shutdown;
     private final ScheduledThreadPoolExecutor executor;
     private final TreeSet<AsyncFileOperator.Block> blocks;
+    private final Runnable forceAction;
+    private volatile boolean forcePending;
 
-    public PriorityFlushStrategy(String prefix, long interval) {
-        blocks = new TreeSet<>((o1, o2) -> (int) (o1.getStartOffset() - o2.getStartOffset()));
+    public PriorityFlushStrategy(String prefix, long interval, Runnable forceAction) {
+        this.blocks = new TreeSet<>((left, right) -> Long.compare(left.getStartOffset(), right.getStartOffset()));
+        this.forceAction = forceAction;
         this.executor = new ScheduledThreadPoolExecutor(1, new NamedThreadFactory(prefix + "-flush-"));
-        executor.scheduleAtFixedRate(() -> {
-            if (blocks.isEmpty()) {
-                return;
-            }
+        this.executor.scheduleWithFixedDelay(this::flushQueued, interval, interval, TimeUnit.MILLISECONDS);
+    }
+
+    private void flushQueued() {
+        if (shutdown) {
+            return;
+        }
+        int pending;
+        synchronized (blocks) {
+            pending = blocks.size();
+        }
+        boolean flushed = false;
+        for (int i = 0; i < pending; i++) {
             AsyncFileOperator.Block block;
             synchronized (blocks) {
                 block = blocks.pollFirst();
             }
             if (block == null) {
-                return;
+                break;
             }
-            block.flush();
-        }, interval, interval, TimeUnit.MILLISECONDS);
+            try {
+                flushed |= block.flush();
+            } catch (RuntimeException e) {
+                log.error("failed to flush block[{}].", block, e);
+                if (block.dirty() && block.markQueued()) {
+                    synchronized (blocks) {
+                        if (!shutdown) {
+                            blocks.add(block);
+                        }
+                    }
+                }
+            }
+        }
+        if (flushed) {
+            forcePending = true;
+        }
+        if (forcePending) {
+            forcePending = false;
+            if (!forceFile()) {
+                forcePending = true;
+            }
+        }
+    }
+
+    private boolean forceFile() {
+        try {
+            forceAction.run();
+            return true;
+        } catch (RuntimeException e) {
+            log.error("failed to force data file.", e);
+            return false;
+        }
+    }
+
+    @Override
+    public void requestForce() {
+        forcePending = true;
     }
 
     @Override
     public void flush(AsyncFileOperator.Block block) {
+        if (shutdown) {
+            return;
+        }
         synchronized (blocks) {
             if (!shutdown) {
                 blocks.add(block);
@@ -46,18 +96,15 @@ public class PriorityFlushStrategy implements FlushStrategy {
     }
 
     @Override
+    public void remove(AsyncFileOperator.Block block) {
+        synchronized (blocks) {
+            blocks.remove(block);
+        }
+    }
+
+    @Override
     public void synFlushAll() {
         shutdown = true;
-        while (true) {
-            AsyncFileOperator.Block block;
-            synchronized (blocks) {
-                block = blocks.pollFirst();
-            }
-            if (block == null) {
-                break;
-            }
-            block.flush();
-        }
         executor.shutdown();
         try {
             if (!executor.awaitTermination(30, TimeUnit.SECONDS)) {
@@ -66,6 +113,30 @@ public class PriorityFlushStrategy implements FlushStrategy {
         } catch (InterruptedException e) {
             executor.shutdownNow();
             Thread.currentThread().interrupt();
+        }
+        boolean flushed = false;
+        while (true) {
+            AsyncFileOperator.Block block;
+            synchronized (blocks) {
+                block = blocks.pollFirst();
+            }
+            if (block == null) {
+                break;
+            }
+            try {
+                flushed |= block.flush();
+            } catch (RuntimeException e) {
+                log.error("failed to flush block[{}] during close.", block, e);
+            }
+        }
+        if (flushed) {
+            forcePending = true;
+        }
+        if (forcePending) {
+            forcePending = false;
+            if (!forceFile()) {
+                log.error("failed to force data file during close.");
+            }
         }
     }
 

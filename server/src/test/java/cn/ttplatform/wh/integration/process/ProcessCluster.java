@@ -230,6 +230,9 @@ public final class ProcessCluster implements AutoCloseable {
         if (candidate == null) {
             return null;
         }
+        if (liveNodes.stream().noneMatch(node -> node.id().equals(candidate))) {
+            return null;
+        }
         if (liveNodes.stream().anyMatch(node -> !candidate.equals(reports.get(node.id())))) {
             return null;
         }

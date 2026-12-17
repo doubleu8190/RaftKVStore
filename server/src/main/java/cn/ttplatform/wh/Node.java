@@ -17,6 +17,7 @@ import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 
 import java.util.Objects;
+import java.util.concurrent.ScheduledFuture;
 
 import static cn.ttplatform.wh.data.FileConstant.*;
 import static java.nio.file.StandardOpenOption.*;
@@ -149,6 +150,7 @@ public class Node {
             return;
         }
         if (isLeader()) {
+            context.flushLogFileMetadata();
             context.cancelUnloggedMembershipChange();
             context.failUnconfirmedReads();
         }
@@ -161,6 +163,22 @@ public class Node {
             nextVoteTo = nodeState.getVoteTo();
         }
         persistNodeState(term, nextVoteTo);
+        if (role.getType() == RoleType.FOLLOWER) {
+            Follower current = (Follower) role;
+            if (lastHeartBeat > 0 && current.getTerm() == term
+                    && Objects.equals(current.getLeaderId(), leaderId)) {
+                current.setVoteTo(nextVoteTo);
+                current.setPreVoteCounts(voteCounts);
+                current.setLastHeartBeat(lastHeartBeat);
+                current.setElectionDeadline(lastHeartBeat + context.randomElectionTimeout());
+                ScheduledFuture<?> electionTask = current.getScheduledFuture();
+                if (electionTask == null || electionTask.isDone() || electionTask.isCancelled()) {
+                    long delay = Math.max(1L, current.getElectionDeadline() - System.currentTimeMillis());
+                    current.setScheduledFuture(context.scheduleElectionTimeout(delay));
+                }
+                return;
+            }
+        }
         Follower follower;
         if (role.getType() != RoleType.FOLLOWER) {
             roleCache.recycle(role);
@@ -170,7 +188,9 @@ public class Node {
             role.cancelTask();
         }
         follower.setTerm(term);
-        follower.setScheduledFuture(context.electionTimeoutTask());
+        long electionDelay = context.randomElectionTimeout();
+        follower.setElectionDeadline(System.currentTimeMillis() + electionDelay);
+        follower.setScheduledFuture(context.scheduleElectionTimeout(electionDelay));
         follower.setLeaderId(leaderId);
         follower.setPreVoteCounts(voteCounts);
         follower.setVoteTo(nextVoteTo);
@@ -229,6 +249,7 @@ public class Node {
         }
         leader.setTerm(term);
         this.role = leader;
+        context.invalidateElectionTimeout();
         int index = context.pendingLog(Log.NO_OP_TYPE, new byte[0]);
         context.getCluster().resetReplicationStates(context.getDataManager().getLastIncludeIndex() + 1, index);
         context.advanceMembershipChange();

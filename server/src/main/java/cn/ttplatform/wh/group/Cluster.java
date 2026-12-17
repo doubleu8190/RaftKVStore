@@ -146,12 +146,18 @@ public class Cluster {
     }
 
     public synchronized boolean hasReplicationQuorum(Predicate<Endpoint> acknowledged) {
-        int oldVotes = (int) endpointMap.entrySet().stream()
-                .filter(entry -> selfId.equals(entry.getKey()) || acknowledged.test(entry.getValue()))
-                .count();
-        int newVotes = (int) newConfigMap.entrySet().stream()
-                .filter(entry -> selfId.equals(entry.getKey()) || acknowledged.test(entry.getValue()))
-                .count();
+        int oldVotes = 0;
+        for (Map.Entry<String, Endpoint> entry : endpointMap.entrySet()) {
+            if (selfId.equals(entry.getKey()) || acknowledged.test(entry.getValue())) {
+                oldVotes++;
+            }
+        }
+        int newVotes = 0;
+        for (Map.Entry<String, Endpoint> entry : newConfigMap.entrySet()) {
+            if (selfId.equals(entry.getKey()) || acknowledged.test(entry.getValue())) {
+                newVotes++;
+            }
+        }
         return hasVotingMajority(oldVotes, newVotes);
     }
 

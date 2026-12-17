@@ -25,6 +25,7 @@ public class AsyncLogIndexFile implements LogIndexOperation {
     private final int lastIncludeIndex;
     private final AsyncFileOperator fileOperator;
     private final LogIndexCache logIndexCache;
+    private final byte[] indexBytes = new byte[LogIndex.BYTES];
     private LogIndexFileMetadataRegion logIndexFileMetadataRegion;
 
     public AsyncLogIndexFile(File file, ServerProperties properties, Pool<ByteBuffer> byteBufferPool, int lastIncludeIndex, LogIndexFileMetadataRegion logIndexFileMetadataRegion) {
@@ -51,15 +52,12 @@ public class AsyncLogIndexFile implements LogIndexOperation {
     }
 
     private LogIndex loadLogIndex(long position) {
-        int index = fileOperator.getInt(position);
-        position += Integer.BYTES;
-        int term = fileOperator.getInt(position);
-        position += Integer.BYTES;
-        int type = fileOperator.getInt(position);
-        position += Integer.BYTES;
-        long offset = fileOperator.getLong(position);
-        LogIndex logIndex = LogIndex.builder().index(index).term(term).type(type).offset(offset).build();
-        logIndexCache.put(index, logIndex);
+        byte[] data = new byte[LogIndex.BYTES];
+        fileOperator.get(position, data);
+        ByteBuffer input = ByteBuffer.wrap(data);
+        LogIndex logIndex = LogIndex.builder().index(input.getInt()).term(input.getInt())
+                .type(input.getInt()).offset(input.getLong()).build();
+        logIndexCache.put(logIndex.getIndex(), logIndex);
         return logIndex;
     }
 
@@ -114,21 +112,18 @@ public class AsyncLogIndexFile implements LogIndexOperation {
         LogIndex logIndex = log.getMetadata();
         logIndex.setOffset(offset);
         long fileSize = logIndexFileMetadataRegion.getFileSize();
-        fileSize = append0(fileSize, logIndex);
-        logIndexFileMetadataRegion.recordFileSize(fileSize);
+        putIndex(indexBytes, 0, logIndex);
+        fileOperator.appendBytes(fileSize, indexBytes);
+        logIndexCache.put(logIndex.getIndex(), logIndex);
+        logIndexFileMetadataRegion.recordFileSize(fileSize + LogIndex.BYTES);
     }
 
-    private long append0(long position, LogIndex logIndex) {
-        fileOperator.appendInt(position, logIndex.getIndex());
-        position += 4;
-        fileOperator.appendInt(position, logIndex.getTerm());
-        position += 4;
-        fileOperator.appendInt(position, logIndex.getType());
-        position += 4;
-        fileOperator.appendLong(position, logIndex.getOffset());
-        position += 8;
-        logIndexCache.put(logIndex.getIndex(), logIndex);
-        return position;
+    private void putIndex(byte[] target, int position, LogIndex logIndex) {
+        ByteBuffer buffer = ByteBuffer.wrap(target, position, LogIndex.BYTES);
+        buffer.putInt(logIndex.getIndex());
+        buffer.putInt(logIndex.getTerm());
+        buffer.putInt(logIndex.getType());
+        buffer.putLong(logIndex.getOffset());
     }
 
     @Override
@@ -143,12 +138,15 @@ public class AsyncLogIndexFile implements LogIndexOperation {
         maxIndex = logs.get(logs.size() - 1).getIndex();
         log.debug("update maxLogIndex to {}.", maxIndex);
         long fileSize = logIndexFileMetadataRegion.getFileSize();
+        byte[] entries = new byte[logs.size() * LogIndex.BYTES];
         for (int i = 0; i < logs.size(); i++) {
             LogIndex logIndex = logs.get(i).getMetadata();
             logIndex.setOffset(offsets[i]);
-            fileSize = append0(fileSize, logIndex);
+            putIndex(entries, i * LogIndex.BYTES, logIndex);
+            logIndexCache.put(logIndex.getIndex(), logIndex);
         }
-        logIndexFileMetadataRegion.recordFileSize(fileSize);
+        fileOperator.appendBytes(fileSize, entries);
+        logIndexFileMetadataRegion.recordFileSize(fileSize + entries.length);
     }
 
     @Override

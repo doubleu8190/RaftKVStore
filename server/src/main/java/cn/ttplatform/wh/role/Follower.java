@@ -21,6 +21,7 @@ public class Follower extends AbstractRole {
     private int preVoteCounts;
     private String voteTo;
     private long lastHeartBeat;
+    private long electionDeadline;
 
     public int getNewConfigPreVoteCounts() {
         return 0xffff & (preVoteCounts >>> 16);

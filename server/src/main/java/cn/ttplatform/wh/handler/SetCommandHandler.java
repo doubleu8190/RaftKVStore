@@ -4,7 +4,6 @@ import cn.ttplatform.wh.cmd.RequestFailedCommand;
 import cn.ttplatform.wh.cmd.SetCommand;
 import cn.ttplatform.wh.constant.DistributableType;
 import cn.ttplatform.wh.GlobalContext;
-import cn.ttplatform.wh.data.log.Log;
 import cn.ttplatform.wh.support.AbstractDistributableHandler;
 import cn.ttplatform.wh.support.Distributable;
 
@@ -22,10 +21,14 @@ public class SetCommandHandler extends AbstractDistributableHandler {
     public void doHandleInSingleMode(Distributable distributable) {
         SetCommand setCommand = (SetCommand) distributable;
         int currentTerm = context.getNode().getTerm();
-        int index = context.pendingLog(Log.SET, context.getKvEntrySerializer().serialize(setCommand.getKeyValuePair()));
+        int index = context.pendingSetLog(setCommand, true);
         context.addPendingCommand(index, setCommand);
-        if (context.canAdvanceCommitIndex(index, currentTerm)) {
-            context.getDataManager().advanceCommitIndex(index);
+        boolean advanceCommitIndex = context.canAdvanceCommitIndex(index, currentTerm);
+        if (advanceCommitIndex) {
+            context.getDataManager().advanceCommitIndexDeferred(index);
+        }
+        context.flushLogFileMetadata();
+        if (advanceCommitIndex) {
             context.advanceLastApplied(index);
         }
     }
@@ -39,7 +42,7 @@ public class SetCommandHandler extends AbstractDistributableHandler {
                             .failedMessage("Server is overloaded, please retry later.").build());
             return;
         }
-        int index = context.pendingLog(Log.SET, context.getKvEntrySerializer().serialize(setCommand.getKeyValuePair()));
+        int index = context.pendingSetLog(setCommand, true);
         context.addPendingCommand(index, setCommand);
         // Schedule a coalesced log replication so that multiple SET commands
         // arriving within the coalescing window are batched into a single

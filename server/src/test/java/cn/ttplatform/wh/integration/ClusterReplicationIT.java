@@ -3,6 +3,7 @@ package cn.ttplatform.wh.integration;
 import static cn.ttplatform.wh.integration.support.ClusterConditions.awaitAllStateValues;
 import static cn.ttplatform.wh.integration.support.ClusterConditions.awaitExactlyOneLeader;
 import static cn.ttplatform.wh.integration.support.ClusterConditions.leader;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 import cn.ttplatform.wh.Node;
@@ -11,7 +12,11 @@ import cn.ttplatform.wh.DefaultRaftKVClient;
 import cn.ttplatform.wh.integration.support.TestCluster;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.After;
@@ -38,7 +43,7 @@ public class ClusterReplicationIT {
     }
 
     @Test
-    public void shouldReplicateSetAndGetAcrossAllNodes() {
+    public void shouldReplicateSetAndGetAcrossAllNodes() throws Exception {
         nodes = TestCluster.startThreeNodes(temporaryFolder.getRoot().toPath(), BASE_CLIENT_PORT, BASE_CONNECTOR_PORT);
         awaitExactlyOneLeader(nodes, WAIT);
 
@@ -52,6 +57,20 @@ public class ClusterReplicationIT {
         awaitAllStateValues(nodes, "user:1", "alice", WAIT);
         for (Node node : nodes) {
             assertTrue(node.getContext().getDataManager().getCommitIndex() >= 1);
+        }
+
+        ExecutorService readers = Executors.newFixedThreadPool(8);
+        try (RaftKVClient readClient = new DefaultRaftKVClient()) {
+            readClient.connect("127.0.0.1", leader.getProperties().getPort());
+            List<Future<String>> reads = new ArrayList<>();
+            for (int i = 0; i < 48; i++) {
+                reads.add(readers.submit(() -> readClient.getSync("user:1", 5, TimeUnit.SECONDS)));
+            }
+            for (Future<String> read : reads) {
+                assertEquals("alice", read.get(10, TimeUnit.SECONDS));
+            }
+        } finally {
+            readers.shutdownNow();
         }
     }
 

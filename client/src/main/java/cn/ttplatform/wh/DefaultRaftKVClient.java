@@ -20,8 +20,9 @@ import io.netty.channel.socket.nio.NioSocketChannel;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.regex.Matcher;
@@ -43,6 +44,8 @@ public class DefaultRaftKVClient implements RaftKVClient, BlockingRaftKVClient,
 
     private static final long DEFAULT_TIMEOUT_MS = 5000L;
     private static final int DEFAULT_CONNECT_TIMEOUT_MS = 5000;
+    private static final String ID_PREFIX = Long.toUnsignedString(ThreadLocalRandom.current().nextLong(), 36) + "-";
+    private static final AtomicLong ID_SEQUENCE = new AtomicLong();
     private static final Pattern ENDPOINT_PATTERN = Pattern.compile(
         "\\s*([^,\\s\\[\\]{}]+)\\s*,\\s*([^,\\s\\[\\]{}]+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)");
 
@@ -239,7 +242,11 @@ public class DefaultRaftKVClient implements RaftKVClient, BlockingRaftKVClient,
 
     @Override
     public boolean setSync(String key, String value, long timeout, TimeUnit unit) {
-        return set(key, value, unit.toMillis(timeout)).getSync(timeout, unit);
+        SetCommand command = SetCommand.builder()
+            .id(newId())
+            .keyValuePair(new KeyValuePair(key, value))
+            .build();
+        return this.<Boolean>sendCommand(command, unit.toMillis(timeout), false).getSync(timeout, unit);
     }
 
     /** Blocking SDK spelling; retained separately from the legacy setSync API. */
@@ -265,7 +272,11 @@ public class DefaultRaftKVClient implements RaftKVClient, BlockingRaftKVClient,
 
     @Override
     public String getSync(String key, long timeout, TimeUnit unit) {
-        return get(key, unit.toMillis(timeout)).getSync(timeout, unit);
+        GetCommand command = GetCommand.builder()
+            .id(newId())
+            .key(key)
+            .build();
+        return this.<String>sendCommand(command, unit.toMillis(timeout), false).getSync(timeout, unit);
     }
 
     /**
@@ -280,7 +291,7 @@ public class DefaultRaftKVClient implements RaftKVClient, BlockingRaftKVClient,
             .key(key)
             .localOnly(true)
             .build();
-        return this.<String>sendCommand(command, unit.toMillis(timeout)).getSync(timeout, unit);
+        return this.<String>sendCommand(command, unit.toMillis(timeout), false).getSync(timeout, unit);
     }
 
     /** Blocking SDK spelling; retained separately from the legacy getSync API. */
@@ -305,7 +316,10 @@ public class DefaultRaftKVClient implements RaftKVClient, BlockingRaftKVClient,
 
     @Override
     public ClusterInfo getClusterInfoSync(long timeout, TimeUnit unit) {
-        return getClusterInfo(unit.toMillis(timeout)).getSync(timeout, unit);
+        GetClusterInfoCommand command = GetClusterInfoCommand.builder()
+            .id(newId())
+            .build();
+        return this.<ClusterInfo>sendCommand(command, unit.toMillis(timeout), false).getSync(timeout, unit);
     }
 
     /** Blocking SDK spelling; retained separately from the legacy API. */
@@ -465,6 +479,11 @@ public class DefaultRaftKVClient implements RaftKVClient, BlockingRaftKVClient,
 
     private <T> ResponseFuture<T> sendCommand(
         cn.ttplatform.wh.cmd.Command command, long timeoutMs) {
+        return sendCommand(command, timeoutMs, true);
+    }
+
+    private <T> ResponseFuture<T> sendCommand(
+        cn.ttplatform.wh.cmd.Command command, long timeoutMs, boolean autoTimeout) {
 
         if (closed) {
             throw new ClientException("Client is closed");
@@ -476,7 +495,7 @@ public class DefaultRaftKVClient implements RaftKVClient, BlockingRaftKVClient,
         }
 
         String commandId = command.getId();
-        ResponseFuture<T> future = ResponseFuture.create(commandId, timeoutMs);
+        ResponseFuture<T> future = ResponseFuture.create(commandId, autoTimeout ? timeoutMs : 0L);
         channelHandler.registerFuture(commandId, future, command);
         future.whenComplete((result, error) -> {
             channelHandler.getPendingRequests().remove(commandId, future);
@@ -520,6 +539,6 @@ public class DefaultRaftKVClient implements RaftKVClient, BlockingRaftKVClient,
     }
 
     private static String newId() {
-        return UUID.randomUUID().toString();
+        return ID_PREFIX + Long.toUnsignedString(ID_SEQUENCE.getAndIncrement(), 36);
     }
 }

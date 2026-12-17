@@ -41,6 +41,9 @@ public class AppendLogEntriesMessageHandler extends AbstractDistributableHandler
     }
 
     private AppendLogEntriesResultMessage process(AppendLogEntriesMessage message) {
+        if (message.getReadRound() > 0 && (message.getLogs() == null || message.getLogs().isEmpty())) {
+            return processReadProbe(message);
+        }
         int term = message.getTerm();
         Role role = context.getNode().getRole();
         int currentTerm = role.getTerm();
@@ -73,12 +76,8 @@ public class AppendLogEntriesMessageHandler extends AbstractDistributableHandler
         }
         if (checkIndexAndTermIfMatched) {
             log.debug("checkIndexAndTerm Matched");
-            int firstChangedIndex = dataManager.pendingLogs(preLogIndex, message.getLogs());
+            int firstChangedIndex = dataManager.pendingLogsDeferred(preLogIndex, message.getLogs());
             if (firstChangedIndex < 0) {
-                // A stale leader may carry a different entry at an index that
-                // is already committed locally.  Never overwrite committed
-                // state; report the conflict so the sender can discard the
-                // stale replication state.
                 return result(message, term, false, 0);
             }
             if (firstChangedIndex > 0) {
@@ -86,13 +85,43 @@ public class AppendLogEntriesMessageHandler extends AbstractDistributableHandler
             }
             int indexOfLastNewEntry = message.getLastIndex();
             int newCommitIndex = Math.min(indexOfLastNewEntry, message.getLeaderCommitIndex());
-            if (context.canAdvanceCommitIndex(newCommitIndex, term)){
-                context.getDataManager().advanceCommitIndex(newCommitIndex);
+            boolean advanced = context.canAdvanceCommitIndex(newCommitIndex, term);
+            if (advanced) {
+                dataManager.advanceCommitIndexDeferred(newCommitIndex);
+            }
+            dataManager.flushLogMetadata();
+            if (advanced) {
                 context.advanceLastApplied(newCommitIndex);
             }
             return result(message, term, true, 0);
         }
         return result(message, term, false, nextIndexHint(dataManager, preLogIndex));
+    }
+
+    private AppendLogEntriesResultMessage processReadProbe(AppendLogEntriesMessage message) {
+        int term = message.getTerm();
+        Node node = context.getNode();
+        RoleType roleType = node.getRole().getType();
+        int currentTerm = node.getRole().getTerm();
+        if (term < currentTerm) {
+            log.debug("receive read probe with term {}, current term is {}, ignore", term, currentTerm);
+            return AppendLogEntriesResultMessage.builder().term(currentTerm).success(false)
+                    .readRound(message.getReadRound()).readProbe(true).build();
+        }
+        if (roleType == RoleType.LEADER && term == currentTerm) {
+            log.debug("receive read probe from another leader {}, step down", message.getSourceId());
+        }
+        String voteTo = null;
+        if (node.getTerm() == term) {
+            if (node.isFollower()) {
+                voteTo = ((Follower) node.getRole()).getVoteTo();
+            } else if (node.isCandidate()) {
+                voteTo = node.getSelfId();
+            }
+        }
+        node.changeToFollower(term, message.getSourceId(), voteTo, 0, 0, System.currentTimeMillis());
+        return AppendLogEntriesResultMessage.builder().term(term).success(true)
+                .readRound(message.getReadRound()).readProbe(true).build();
     }
 
     private AppendLogEntriesResultMessage result(AppendLogEntriesMessage message, int term,

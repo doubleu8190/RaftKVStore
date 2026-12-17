@@ -364,6 +364,44 @@ public class ClusterFaultInjectionIT {
         }
     }
 
+    @Test
+    public void shouldRetryReadProbeAfterRequestsAreDroppedAndHealed() {
+        nodes = TestCluster.startThreeNodes(temporaryFolder.getRoot().toPath(), BASE_CLIENT_PORT, BASE_CONNECTOR_PORT);
+        Node leader = awaitExactlyOneLeader(nodes, WAIT);
+        try (DefaultRaftKVClient setup = new DefaultRaftKVClient()) {
+            setup.connect("127.0.0.1", leader.getProperties().getPort());
+            assertTrue(setup.setSync("retry-read", "value", 5, TimeUnit.SECONDS));
+        }
+        FaultyTransport transport = TestCluster.installFaultyTransport(leader);
+        transports.add(transport);
+        for (Node node : nodes) {
+            if (node != leader) {
+                transport.dropMessage(leader.getSelfId(), node.getSelfId(), APPEND_LOG_ENTRIES);
+            }
+        }
+        DefaultRaftKVClient client = new DefaultRaftKVClient();
+        try {
+            client.connect("127.0.0.1", leader.getProperties().getPort());
+            ResponseFuture<String> firstRead = client.get("retry-read", 5_000L);
+            ResponseFuture<String> queuedRead = client.get("retry-read", 5_000L);
+            long deadline = System.nanoTime() + WAIT.toNanos();
+            while (System.nanoTime() < deadline) {
+                int pending = leader.getContext().getPendingGetCommandMap().values().stream()
+                        .mapToInt(List::size).sum();
+                if (pending >= 2) {
+                    break;
+                }
+                sleep(5);
+            }
+            sleep(20);
+            transport.healAll();
+            assertEquals("value", firstRead.getSync(3, TimeUnit.SECONDS));
+            assertEquals("value", queuedRead.getSync(3, TimeUnit.SECONDS));
+        } finally {
+            client.close();
+        }
+    }
+
     private static void sleep(long millis) {
         try {
             Thread.sleep(millis);

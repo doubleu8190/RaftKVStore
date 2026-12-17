@@ -86,7 +86,7 @@ public class ServerDuplexChannelHandler extends AbstractDuplexChannelHandler {
                 Follower role = (Follower) context.getNode().getRole();
                 leaderId = role.getLeaderId();
             }
-            log.info("current role is not a leader, redirect request to node[id={}]", leaderId);
+            log.debug("current role is not a leader, redirect request to node[id={}]", leaderId);
             RedirectCommand redirect = RedirectCommand.builder().id(command.getId()).leader(leaderId)
                 .endpointMetaData(context.getCluster().getAllEndpointMetaData().toString()).build();
             Channel redirectChannel = ctx.channel();

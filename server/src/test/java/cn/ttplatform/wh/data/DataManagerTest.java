@@ -2,6 +2,7 @@ package cn.ttplatform.wh.data;
 
 import cn.ttplatform.wh.GlobalContext;
 import cn.ttplatform.wh.StateMachine;
+import cn.ttplatform.wh.cmd.KeyValuePair;
 import cn.ttplatform.wh.config.ServerProperties;
 import cn.ttplatform.wh.data.index.LogIndexFileMetadataRegion;
 import cn.ttplatform.wh.data.log.Log;
@@ -86,6 +87,27 @@ public class DataManagerTest {
         } finally {
             manager.close();
         }
+    }
+
+    @Test
+    public void shouldCacheRecentLogsAndParsedSetValueUntilReplaced() {
+        KeyValuePair pair = new KeyValuePair("recent-key", "recent-value");
+        Log first = LogFactory.createEntry(Log.SET, 1, 0, new byte[]{1, 2, 3});
+        Assert.assertEquals(1, dataManager.pendingLogDeferred(first, pair));
+        Assert.assertSame(first, dataManager.getLog(1));
+        Assert.assertSame(first, dataManager.range(1, 2).getFirst());
+        Assert.assertSame(pair, dataManager.getCachedKeyValuePair(first));
+
+        dataManager.advanceCommitIndexDeferred(1);
+        dataManager.flushLogMetadata();
+        Assert.assertEquals(1, dataManager.getCommitIndex());
+
+        Log replacement = LogFactory.createEntry(Log.NO_OP_TYPE, 2, 2, new byte[0]);
+        Assert.assertEquals(2, dataManager.pendingLogs(1, List.of(replacement)));
+        Assert.assertSame(replacement, dataManager.getLog(2));
+        Assert.assertSame(first, dataManager.range(1, 3).get(0));
+        Assert.assertSame(replacement, dataManager.range(1, 3).get(1));
+        Assert.assertNull(dataManager.getCachedKeyValuePair(replacement));
     }
 
     @Test

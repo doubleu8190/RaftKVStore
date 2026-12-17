@@ -37,10 +37,19 @@ public class AsyncFileOperator {
             this.fileChannel = FileChannel.open(file.toPath(), READ, WRITE, CREATE);
             this.blockSize = properties.getBlockSize();
             this.blocks = new LRU<>(properties.getBlockCacheSize());
-            this.flushStrategy = new PriorityFlushStrategy(file.getName(), properties.getBlockFlushInterval());
+            this.flushStrategy = new PriorityFlushStrategy(file.getName(), properties.getBlockFlushInterval(),
+                    this::forceFileChannel);
             log.info("open the file[{}].", file);
         } catch (IOException e) {
             throw new OperateFileException("failed to open the file channel.", e);
+        }
+    }
+
+    private void forceFileChannel() {
+        try {
+            fileChannel.force(true);
+        } catch (IOException e) {
+            throw new OperateFileException("failed to force the data file.", e);
         }
     }
 
@@ -64,16 +73,25 @@ public class AsyncFileOperator {
         if (kvEntry != null) {
             // if pool is full, a latest recent used block will be removed.
             Block removed = kvEntry.getValue();
+            flushStrategy.remove(removed);
             removed.cancelExistBit();
             if (removed.dirty()) {
-                // Flush synchronously so a dirty block is never evicted and recycled
-                // before its contents reach disk. Otherwise, a later read that reloads
-                // this block from disk would observe stale data. Normal writes remain
-                // asynchronous via the flush strategy below.
-                removed.flush();
+                // Write the evicted block synchronously so a later read never observes
+                // stale data. The background flusher (or close) is responsible for the
+                // fsync, avoiding a force syscall on the Raft core thread per eviction.
+                if (removed.flush()) {
+                    flushStrategy.requestForce();
+                }
+            } else {
+                removed.recycleOnce();
             }
         }
-        flushStrategy.flush(block);
+    }
+
+    private void enqueueIfDirty(Block block) {
+        if (block.markQueued()) {
+            flushStrategy.flush(block);
+        }
     }
 
     private Block getBlock(long position, boolean load) {
@@ -117,7 +135,9 @@ public class AsyncFileOperator {
         if (byteBuffer.capacity() != blockSize) {
             throw new IllegalArgumentException(String.format("byteBuffer's capacity must be %d, but is %d.", blockSize, byteBuffer.capacity()));
         }
-        addBlock(position, new Block(position, byteBuffer));
+        Block block = new Block(position, byteBuffer);
+        addBlock(position, block);
+        enqueueIfDirty(block);
         byteBuffer.limit(byteBuffer.capacity());
     }
 
@@ -127,7 +147,7 @@ public class AsyncFileOperator {
         while (byteBuffer.hasRemaining()) {
             Block block = getBlock(position, false);
             block.put((int) (position - block.startOffset), byteBuffer);
-            flushStrategy.flush(block);
+            enqueueIfDirty(block);
             position = position + byteBuffer.position() - offset;
             offset = byteBuffer.position();
         }
@@ -140,7 +160,7 @@ public class AsyncFileOperator {
             int relativePosition = (int) (position - block.startOffset);
             int length = Math.min(bytes.length - offset, blockSize - relativePosition);
             block.put(relativePosition, bytes, offset, length);
-            flushStrategy.flush(block);
+            enqueueIfDirty(block);
             offset += length;
             position += length;
         }
@@ -149,13 +169,13 @@ public class AsyncFileOperator {
     public void write(long position, byte b) {
         Block block = getBlock(position, (position & (blockSize - 1)) != 0);
         block.put((int) (position - block.startOffset), b);
-        flushStrategy.flush(block);
+        enqueueIfDirty(block);
     }
 
     public void appendInt(long position, int v) {
         Block block = getBlock(position, (position & (blockSize - 1)) != 0);
         block.putInt((int) (position - block.startOffset), v);
-        flushStrategy.flush(block);
+        enqueueIfDirty(block);
     }
 
 
@@ -167,14 +187,14 @@ public class AsyncFileOperator {
             int value = 0;
             value |= (int) (v >>> Integer.BYTES);
             block.putInt((int) (position - block.startOffset), value);
-            flushStrategy.flush(block);
+            enqueueIfDirty(block);
             position += Integer.BYTES;
             block = getBlock(position, (position & (blockSize - 1)) != 0);
             value = 0;
             value |= (int) v;
             block.putInt((int) (position - block.startOffset), value);
         }
-        flushStrategy.flush(block);
+        enqueueIfDirty(block);
     }
 
     public byte read(long position) {
@@ -218,8 +238,10 @@ public class AsyncFileOperator {
             if (inPool(blockId)) {
                 LRU.KVEntry<Long, Block> remove = blocks.remove(blockId);
                 Block block = remove.getValue();
+                flushStrategy.remove(block);
                 block.cancelValidBit();
                 block.cancelExistBit();
+                block.recycleOnce();
             }
             blockId += blockSize;
         }
@@ -253,11 +275,12 @@ public class AsyncFileOperator {
         long endOffset;
         /**
          * use a byte record state.
-         * --------------------valid
-         * ------------------------exist
-         * ---------------------------dirty
-         * 0   0   0   0   0   0   0   0
+         * bit0 dirty, bit1 exist, bit2 valid, bit3 queued
          */
+        static final byte DIRTY = 0x01;
+        static final byte EXIST = 0x02;
+        static final byte VALID = 0x04;
+        static final byte QUEUED = 0x08;
         volatile byte state;
         ByteBuffer byteBuffer;
         private boolean recycled;
@@ -268,9 +291,9 @@ public class AsyncFileOperator {
             this.byteBuffer = byteBufferPool.allocate();
             if (load) {
                 load();
-                this.state = 0x06;
+                this.state = EXIST | VALID;
             } else {
-                this.state = 0x07;
+                this.state = DIRTY | EXIST | VALID;
             }
             log.debug("create a block[{},{}] for {}.", startOffset, endOffset, file);
         }
@@ -280,7 +303,7 @@ public class AsyncFileOperator {
             this.endOffset = startOffset + buffer.capacity() - 1;
             buffer.limit(buffer.capacity());
             this.byteBuffer = buffer;
-            this.state = 0x07;
+            this.state = DIRTY | EXIST | VALID;
             log.debug("create a block[{},{}] for {}.", startOffset, endOffset, file);
         }
 
@@ -293,26 +316,41 @@ public class AsyncFileOperator {
             }
         }
 
-        public void flush() {
-            synchronized (this) {
-                try {
-                    if (valid() && dirty()) {
-                        byteBuffer.position(0);
-                        byteBuffer.limit(byteBuffer.capacity());
-                        fileChannel.write(byteBuffer, startOffset);
-                        state = (byte) (state >>> 1 << 1);
-                        fileChannel.force(true);
-                        log.info("flush a dirty block[{}] into {}.", this, file);
-                    }
-                } catch (IOException e) {
-                    throw new OperateFileException(String.format("failed to write %d bytes into file at offset[%d].", byteBuffer.limit(), startOffset), e);
-                } finally {
-                    if (!exist() && !recycled) {
-                        // the block had been removed from block pool, so we need recycle this buffer only once.
-                        recycled = true;
-                        recycle();
-                    }
+        public synchronized boolean markQueued() {
+            if ((state & QUEUED) == QUEUED) {
+                return false;
+            }
+            state |= QUEUED;
+            return true;
+        }
+
+        public synchronized boolean flush() {
+            boolean flushed = false;
+            boolean completed = false;
+            try {
+                if (valid() && dirty()) {
+                    byteBuffer.position(0);
+                    byteBuffer.limit(byteBuffer.capacity());
+                    fileChannel.write(byteBuffer, startOffset);
+                    flushed = true;
+                    log.debug("flush a dirty block[{}] into {}.", this, file);
                 }
+                completed = true;
+            } catch (IOException e) {
+                throw new OperateFileException(String.format("failed to write %d bytes into file at offset[%d].", byteBuffer.limit(), startOffset), e);
+            } finally {
+                state &= completed ? ~(DIRTY | QUEUED) : ~QUEUED;
+                if (!exist()) {
+                    recycleOnce();
+                }
+            }
+            return flushed;
+        }
+
+        public synchronized void recycleOnce() {
+            if (!recycled) {
+                recycled = true;
+                recycle();
             }
         }
 
@@ -324,31 +362,31 @@ public class AsyncFileOperator {
             }
             byteBuffer.put(source);
             source.limit(limit);
-            state |= 0x07;
+            state |= DIRTY | EXIST | VALID;
         }
 
         public synchronized void put(int position, byte[] src, int offset, int length) {
             byteBuffer.position(position);
             byteBuffer.put(src, offset, length);
-            state |= 0x07;
+            state |= DIRTY | EXIST | VALID;
         }
 
         public synchronized void putInt(int position, int i) {
             byteBuffer.position(position);
             byteBuffer.putInt(i);
-            state |= 0x07;
+            state |= DIRTY | EXIST | VALID;
         }
 
         public synchronized void putLong(int position, long l) {
             byteBuffer.position(position);
             byteBuffer.putLong(l);
-            state |= 0x07;
+            state |= DIRTY | EXIST | VALID;
         }
 
         public synchronized void put(int position, byte b) {
             byteBuffer.position(position);
             byteBuffer.put(b);
-            state |= 0x07;
+            state |= DIRTY | EXIST | VALID;
         }
 
         public synchronized int get(int position, ByteBuffer destination, int length) {
@@ -389,23 +427,23 @@ public class AsyncFileOperator {
         }
 
         public boolean valid() {
-            return (state & 0x04) == 0x04;
+            return (state & VALID) == VALID;
         }
 
         public boolean dirty() {
-            return (state & 0x01) == 0x01;
+            return (state & DIRTY) == DIRTY;
         }
 
         public boolean exist() {
-            return (state & 0x02) == 0x02;
+            return (state & EXIST) == EXIST;
         }
 
         public synchronized void cancelValidBit() {
-            state &= ~0x04;
+            state &= ~VALID;
         }
 
         public synchronized void cancelExistBit() {
-            state &= ~0x02;
+            state &= ~EXIST;
         }
 
         public void recycle() {

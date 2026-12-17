@@ -93,6 +93,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -120,6 +121,10 @@ public class GlobalContext {
     private final Map<Integer, List<GetCommand>> pendingGetCommandMap = new HashMap<>();
     private final Map<Integer, SetCommand> pendingSetCommandMap = new HashMap<>();
     private final Map<String, ReadRequest> pendingReads = new HashMap<>();
+    private ReadBatch inFlightReadBatch;
+    private ReadBatch pendingReadBatch;
+    private ScheduledFuture<?> readProbeRetryFuture;
+    private long electionTimerGeneration;
     private final ServerProperties properties;
     private final Pool<LinkedBuffer> linkedBufferPool;
     private final Pool<ByteBuffer> byteBufferPool;
@@ -254,35 +259,70 @@ public class GlobalContext {
         return registry;
     }
 
+    public long randomElectionTimeout() {
+        int minElectionTimeout = properties.getMinElectionTimeout();
+        int maxElectionTimeout = properties.getMaxElectionTimeout();
+        return ThreadLocalRandom.current().nextInt(maxElectionTimeout - minElectionTimeout) + minElectionTimeout;
+    }
+
+    public ScheduledFuture<?> scheduleElectionTimeout(long timeout) {
+        if (scheduler == null) {
+            return null;
+        }
+        long generation = ++electionTimerGeneration;
+        return scheduler.scheduleOnce(() -> handleElectionTimeout(generation), Math.max(1L, timeout));
+    }
+
+    public void invalidateElectionTimeout() {
+        electionTimerGeneration++;
+    }
+
     public ScheduledFuture<?> electionTimeoutTask() {
-        return scheduler.scheduleElectionTimeoutTask(() -> {
-            if (node.isLeader()) {
-                logger.warn("current node[{}] role type is leader, ignore this process.", properties.getNodeId());
+        long timeout = randomElectionTimeout();
+        if (node != null && node.isFollower()) {
+            ((Follower) node.getRole()).setElectionDeadline(System.currentTimeMillis() + timeout);
+        }
+        return scheduleElectionTimeout(timeout);
+    }
+
+    private void handleElectionTimeout(long generation) {
+        if (closed || generation != electionTimerGeneration) {
+            return;
+        }
+        if (node.isLeader()) {
+            logger.warn("current node[{}] role type is leader, ignore this process.", properties.getNodeId());
+            return;
+        }
+        int currentTerm = node.getTerm();
+        if (!cluster.isVoter(node.getSelfId())) {
+            node.changeToFollower(currentTerm, null, null, 0, 0, 0L);
+            return;
+        }
+        if (node.isFollower()) {
+            Follower follower = (Follower) node.getRole();
+            long remaining = follower.getElectionDeadline() - System.currentTimeMillis();
+            if (remaining > 0) {
+                follower.setScheduledFuture(scheduleElectionTimeout(remaining));
                 return;
             }
-            int currentTerm = node.getTerm();
-            if (!cluster.isVoter(node.getSelfId())) {
-                node.changeToFollower(currentTerm, null, null, 0, 0, 0L);
-                return;
-            }
-            if (node.isCandidate()) {
+        }
+        if (node.isCandidate()) {
+            startElection(currentTerm + 1);
+        } else {
+            String selfId = node.getSelfId();
+            int oldCounts = cluster.inOldConfig(selfId) ? 1 : 0;
+            int newCounts = cluster.inNewConfig(selfId) ? 1 : 0;
+            if (cluster.hasVotingMajority(oldCounts, newCounts)) {
                 startElection(currentTerm + 1);
-            } else {
-                String selfId = node.getSelfId();
-                int oldCounts = cluster.inOldConfig(selfId) ? 1 : 0;
-                int newCounts = cluster.inNewConfig(selfId) ? 1 : 0;
-                if (cluster.hasVotingMajority(oldCounts, newCounts)) {
-                    startElection(currentTerm + 1);
-                    return;
-                }
-                node.changeToFollower(currentTerm, null, null, oldCounts, newCounts, 0L);
-                PreVoteMessage preVoteMessage = PreVoteMessage.builder()
-                        .lastLogTerm(dataManager.getTermOfLastLog())
-                        .lastLogIndex(dataManager.getIndexOfLastLog())
-                        .build();
-                sendMessageToOthers(preVoteMessage);
+                return;
             }
-        });
+            node.changeToFollower(currentTerm, null, null, oldCounts, newCounts, 0L);
+            PreVoteMessage preVoteMessage = PreVoteMessage.builder()
+                    .lastLogTerm(dataManager.getTermOfLastLog())
+                    .lastLogIndex(dataManager.getIndexOfLastLog())
+                    .build();
+            sendMessageToOthers(preVoteMessage);
+        }
     }
 
     public void startElection(int term) {
@@ -334,6 +374,11 @@ public class GlobalContext {
         if (closed || scheduler == null || logReplicationScheduled) {
             return;
         }
+        if (node.isLeader() && hasIdleVoterEndpoint()) {
+            dataManager.flushLogMetadata();
+            doLogReplication();
+            return;
+        }
         synchronized (this) {
             if (closed || scheduler == null || logReplicationScheduled) {
                 return;
@@ -342,8 +387,11 @@ public class GlobalContext {
             try {
                 logReplicationScheduledFuture = scheduler.scheduleOnce(() -> {
                     logReplicationScheduled = false;
-                    if (!closed && node.isLeader()) {
-                        doLogReplication();
+                    if (!closed) {
+                        dataManager.flushLogMetadata();
+                        if (node.isLeader()) {
+                            doLogReplication();
+                        }
                     }
                 }, properties.getLogReplicationCoalesceInterval());
             } catch (RejectedExecutionException e) {
@@ -357,10 +405,23 @@ public class GlobalContext {
         return pendingSetCommandMap.size() < properties.getMaxPendingSetCommands();
     }
 
+    private boolean hasIdleVoterEndpoint() {
+        if (cluster == null) {
+            return false;
+        }
+        for (Endpoint endpoint : cluster.getAllEndpointExceptSelf()) {
+            if (cluster.isVoter(endpoint.getNodeId()) && !endpoint.isReplicating()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void doLogReplication() {
         if (!node.isLeader()) {
             return;
         }
+        dataManager.flushLogMetadata();
         int currentTerm = node.getTerm();
         String selfId = node.getSelfId();
         int oldVotes = cluster.inOldConfig(selfId) ? 1 : 0;
@@ -458,7 +519,7 @@ public class GlobalContext {
             applied = lastIncludeIndex;
         }
         applyLogs(dataManager.range(applied + 1, newCommitIndex + 1));
-        logger.info("advanceLastApplied, newCommitIndex is {}.", newCommitIndex);
+        logger.debug("advanceLastApplied, newCommitIndex is {}.", newCommitIndex);
         if (dataManager.shouldGenerateSnapshot(properties.getSnapshotGenerateThreshold())) {
             generateSnapshot();
         }
@@ -470,8 +531,15 @@ public class GlobalContext {
             logger.debug("There is currently an executing task, reject this operation.");
             return;
         }
+        int applied = stateMachine.getApplied();
+        Log lastLog = dataManager.getLog(applied);
+        if (lastLog == null) {
+            stateMachine.stopGenerating();
+            logger.debug("skip snapshot because log indexed {} is unavailable.", applied);
+            return;
+        }
         try {
-            subTaskExecutor.execute(new GenerateSnapshotTask(this, stateMachine.getApplied(), committedConfiguration));
+            subTaskExecutor.execute(new GenerateSnapshotTask(this, applied, lastLog.getTerm(), committedConfiguration));
         } catch (RejectedExecutionException e) {
             stateMachine.stopGenerating();
             logger.debug("the snapshot task queue is full, retry on the next commit.");
@@ -800,8 +868,11 @@ public class GlobalContext {
     }
 
     private void replySetResult(Log log) {
-        byte[] command = log.getCommand();
-        KeyValuePair keyValuePair = kvEntrySerializer.deserialize(command, command.length);
+        KeyValuePair keyValuePair = dataManager.getCachedKeyValuePair(log);
+        if (keyValuePair == null) {
+            byte[] command = log.getCommand();
+            keyValuePair = kvEntrySerializer.deserialize(command, command.length);
+        }
         stateMachine.set(keyValuePair.getKey(), keyValuePair.getValue());
         // The reply is correlated with the request that created this index,
         // but the state that is applied always comes from the committed log
@@ -874,59 +945,127 @@ public class GlobalContext {
 
     /**
      * Register a linearizable read.  The leader must receive an AppendEntries
-     * response from a quorum after this request arrived before the local value
-     * can be returned.
+     * response from a quorum after the probe round carrying this request was
+     * sent before the local value can be returned.  Reads arriving while a
+     * probe round is in flight are grouped into the next round.
      */
     public void registerRead(GetCommand command) {
         int term = node.getTerm();
         int index = dataManager.getNextIndex() - 1;
-        int round = ++readRoundCounter;
-        ReadRequest request = new ReadRequest(command, index, term, round);
+        ReadRequest request = new ReadRequest(command, index, term, 0);
         pendingReads.put(command.getId(), request);
         pendingGetCommandMap.computeIfAbsent(index, key -> new ArrayList<>()).add(command);
-        sendReadProbe(round, term);
-        tryConfirmReads();
+        if (pendingReadBatch == null) {
+            pendingReadBatch = new ReadBatch();
+        }
+        pendingReadBatch.requests.add(request);
+        dispatchReadBatch();
+    }
+
+    private void dispatchReadBatch() {
+        if (closed || cluster == null || !node.isLeader()
+                || inFlightReadBatch != null || pendingReadBatch == null
+                || pendingReadBatch.requests.isEmpty()) {
+            return;
+        }
+        ReadBatch batch = pendingReadBatch;
+        pendingReadBatch = null;
+        batch.round = ++readRoundCounter;
+        batch.term = node.getTerm();
+        for (ReadRequest request : batch.requests) {
+            request.round = batch.round;
+            request.term = batch.term;
+        }
+        inFlightReadBatch = batch;
+        sendReadProbe(batch.round, batch.term);
+        scheduleReadProbeRetry(batch);
+    }
+
+    private long readProbeRetryTimeoutMillis() {
+        return Math.max(20L, Math.min(1000L, properties.getMinElectionTimeout() / 2L));
+    }
+
+    private void scheduleReadProbeRetry(ReadBatch batch) {
+        if (closed || scheduler == null) {
+            return;
+        }
+        try {
+            readProbeRetryFuture = scheduler.scheduleOnce(
+                    () -> retryReadProbe(batch), readProbeRetryTimeoutMillis());
+        } catch (RejectedExecutionException e) {
+            readProbeRetryFuture = null;
+        }
+    }
+
+    private void retryReadProbe(ReadBatch batch) {
+        if (closed || !node.isLeader() || batch != inFlightReadBatch) {
+            return;
+        }
+        if (batch.term != node.getTerm()) {
+            clearInFlightReadBatch();
+            return;
+        }
+        sendReadProbe(batch.round, batch.term);
+        scheduleReadProbeRetry(batch);
+    }
+
+    private void clearInFlightReadBatch() {
+        inFlightReadBatch = null;
+        if (readProbeRetryFuture != null) {
+            readProbeRetryFuture.cancel(false);
+            readProbeRetryFuture = null;
+        }
     }
 
     private void sendReadProbe(int round, int term) {
-        cluster.getAllEndpointExceptSelf().forEach(endpoint -> {
+        for (Endpoint endpoint : cluster.getAllEndpointExceptSelf()) {
             if (!cluster.isVoter(endpoint.getNodeId())) {
-                return;
+                continue;
             }
-            Message message = dataManager.createAppendLogEntriesMessage(term, endpoint,
-                    properties.getMaxTransferLogs());
-            if (!(message instanceof AppendLogEntriesMessage appendEntriesMessage)) {
-                return;
-            }
-            appendEntriesMessage.setReadRound(round);
-            sendMessage(appendEntriesMessage, endpoint);
-            endpoint.setReplicating(true);
-            endpoint.setLastHeartBeat(System.currentTimeMillis());
-        });
+            AppendLogEntriesMessage probe = AppendLogEntriesMessage.builder()
+                    .term(term)
+                    .leaderCommitIndex(dataManager.getCommitIndex())
+                    .matchComplete(true)
+                    .preLogIndex(dataManager.getIndexOfLastLog())
+                    .preLogTerm(0)
+                    .readRound(round)
+                    .build();
+            sendMessage(probe, endpoint);
+        }
     }
 
     public void tryConfirmReads() {
-        if (closed || !node.isLeader()) {
+        if (closed || !node.isLeader() || inFlightReadBatch == null) {
             return;
         }
+        ReadBatch batch = inFlightReadBatch;
         int currentTerm = node.getTerm();
-        List<Integer> replyIndexes = new ArrayList<>();
-        for (ReadRequest request : pendingReads.values()) {
-            if (request.confirmed || request.removed || request.term != currentTerm) {
-                continue;
-            }
-            if (!cluster.hasReplicationQuorum(endpoint -> endpoint.getLastReadRound() >= request.round)) {
+        if (batch.term != currentTerm) {
+            clearInFlightReadBatch();
+            return;
+        }
+        if (!cluster.hasReplicationQuorum(endpoint -> endpoint.getLastReadRound() >= batch.round)) {
+            return;
+        }
+        clearInFlightReadBatch();
+        Set<Integer> replyIndexes = new java.util.HashSet<>();
+        int applied = stateMachine.getApplied();
+        for (ReadRequest request : batch.requests) {
+            if (request.removed || request.term != currentTerm) {
                 continue;
             }
             request.confirmed = true;
-            if (stateMachine.getApplied() >= request.index) {
+            if (applied >= request.index) {
                 replyIndexes.add(request.index);
             }
         }
         replyIndexes.forEach(this::replyGetResult);
+        dispatchReadBatch();
     }
 
     public void failUnconfirmedReads() {
+        clearInFlightReadBatch();
+        pendingReadBatch = null;
         List<ReadRequest> failed = new ArrayList<>();
         for (ReadRequest request : pendingReads.values()) {
             if (!request.confirmed && !request.removed) {
@@ -988,6 +1127,23 @@ public class GlobalContext {
             installConfiguration(log);
         }
         return index;
+    }
+
+    public int pendingSetLog(SetCommand setCommand, boolean deferMetadata) {
+        KeyValuePair keyValuePair = setCommand.getKeyValuePair();
+        byte[] command = kvEntrySerializer.serialize(keyValuePair);
+        Log log = LogFactory.createEntry(Log.SET, node.getTerm(), 0, command);
+        int index = deferMetadata
+                ? dataManager.pendingLogDeferred(log, keyValuePair)
+                : dataManager.pendingLog(log, keyValuePair);
+        if (cluster != null) {
+            installConfiguration(log);
+        }
+        return index;
+    }
+
+    public void flushLogFileMetadata() {
+        dataManager.flushLogMetadata();
     }
 
     public void addPendingCommand(int index, SetCommand cmd) {
@@ -1056,6 +1212,10 @@ public class GlobalContext {
         if (logReplicationScheduledFuture != null) {
             logReplicationScheduledFuture.cancel(false);
         }
+        if (readProbeRetryFuture != null) {
+            readProbeRetryFuture.cancel(false);
+            readProbeRetryFuture = null;
+        }
         if (scheduler != null) {
             scheduler.close();
         }
@@ -1090,11 +1250,17 @@ public class GlobalContext {
         }
     }
 
+    private static final class ReadBatch {
+        private final List<ReadRequest> requests = new ArrayList<>();
+        private int round;
+        private int term;
+    }
+
     private static final class ReadRequest {
         private final GetCommand command;
         private final int index;
-        private final int term;
-        private final int round;
+        private int term;
+        private int round;
         private boolean confirmed;
         private boolean removed;
 

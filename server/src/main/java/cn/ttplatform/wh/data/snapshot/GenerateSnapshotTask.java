@@ -16,12 +16,14 @@ public class GenerateSnapshotTask implements Runnable {
 
     private final GlobalContext context;
     private final int lastIncludeIndex;
+    private final int lastIncludeTerm;
     private final Log configuration;
     private final SnapshotBuilder snapshotBuilder;
 
-    public GenerateSnapshotTask(GlobalContext context, int lastIncludeIndex, Log configuration) {
+    public GenerateSnapshotTask(GlobalContext context, int lastIncludeIndex, int lastIncludeTerm, Log configuration) {
         this.context = context;
         this.lastIncludeIndex = lastIncludeIndex;
+        this.lastIncludeTerm = lastIncludeTerm;
         this.configuration = configuration;
         DataManager dataManager = context.getDataManager();
         this.snapshotBuilder = new SnapshotBuilder(context.getProperties().getBase(), context.getByteBufferPool(),
@@ -42,12 +44,6 @@ public class GenerateSnapshotTask implements Runnable {
             stateMachine.stopGenerating();
             return;
         }
-        Log lastLog = dataManager.getLog(lastIncludeIndex);
-        if (lastLog == null) {
-            log.debug("skip obsolete snapshot task at index {}", lastIncludeIndex);
-            stateMachine.stopGenerating();
-            return;
-        }
         byte[] snapshotData = stateMachine.generateSnapshotData();
         log.info("had generated snapshot data, size is {}.", snapshotData.length);
         if (context.isClosed()) {
@@ -55,7 +51,6 @@ public class GenerateSnapshotTask implements Runnable {
             return;
         }
         try {
-            int lastIncludeTerm = lastLog.getTerm();
             snapshotBuilder.setBaseInfo(lastIncludeIndex, lastIncludeTerm, context.getNode().getSelfId());
             if (configuration != null) {
                 snapshotBuilder.append(Snapshot.configurationHeader(configuration));

@@ -9,5 +9,10 @@ public interface FlushStrategy {
 
     void flush(AsyncFileOperator.Block block);
 
+    void remove(AsyncFileOperator.Block block);
+
+    default void requestForce() {
+    }
+
     void synFlushAll();
 }

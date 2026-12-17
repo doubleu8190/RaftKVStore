@@ -217,7 +217,7 @@ java -jar server/target/server-1.0-jar-with-dependencies.jar \
 | `bossThreads` | int | `1` | Boss EventLoopGroup 线程数 |
 | `workerThreads` | int | `1` | Worker EventLoopGroup 线程数 |
 | `backlog` | int | - | TCP backlog |
-| `tcpNoDelay` | boolean | - | 是否禁用 Nagle 算法 |
+| `tcpNoDelay` | boolean | `false` | 是否禁用 Nagle 算法 |
 
 #### 选举配置
 | 配置项 | 类型 | 默认值 | 说明 |
@@ -230,17 +230,17 @@ java -jar server/target/server-1.0-jar-with-dependencies.jar \
 |--------|------|--------|------|
 | `logReplicationDelay` | long | `1000` | 日志复制延迟（毫秒） |
 | `logReplicationInterval` | long | `1000` | 日志复制间隔（毫秒） |
-| `maxTransferLogs` | int | `10000` | 单次最大传输日志条数 |
+| `maxTransferLogs` | int | `500` | 单次最大传输日志条数 |
 | `maxTransferSize` | int | `10240` | 单次最大传输字节数 |
 
 #### 存储配置
 | 配置项 | 类型 | 默认值 | 说明 |
 |--------|------|--------|------|
 | `basePath` | String | - | 数据存储根目录 |
-| `snapshotGenerateThreshold` | int | `10485760` | 快照生成阈值（字节，默认 10MB） |
+| `snapshotGenerateThreshold` | int | `104857600` | 快照生成阈值（字节，默认 100MiB） |
 | `synLogFlush` | boolean | `false` | 是否同步刷盘（false=异步） |
-| `blockCacheSize` | int | `50` | 异步刷盘块缓存大小 |
-| `blockSize` | int | `4194304` | 块大小（字节，默认 4MB） |
+| `blockCacheSize` | int | `65536` | 异步刷盘块缓存大小 |
+| `blockSize` | int | `4096` | 块大小（字节，默认 4KiB） |
 | `blockFlushInterval` | long | `1000` | 块刷盘间隔（毫秒） |
 | `logIndexCacheSize` | int | `100` | 日志索引缓存大小 |
 
@@ -248,7 +248,7 @@ java -jar server/target/server-1.0-jar-with-dependencies.jar \
 | 配置项 | 类型 | 默认值 | 说明 |
 |--------|------|--------|------|
 | `linkedBuffPoolSize` | int | `16` | LinkedBuffer 池大小 |
-| `byteBufferPoolSize` | int | `10` | ByteBuffer 池大小 |
+| `byteBufferPoolSize` | int | `16` | ByteBuffer 池大小 |
 | `byteBufferSizeLimit` | int | `16777216` | ByteBuffer 大小上限（字节，默认 16MB） |
 | `useDirectByteBuffer` | boolean | `true` | 是否使用堆外内存 |
 
@@ -367,8 +367,17 @@ java -DENV_NODE_ID=node-A -DENV_PORT=9999 -jar server/target/server-1.0-jar-with
 - **单线程串行化**：所有 Raft 状态变更在单线程 core executor 上串行执行，避免锁竞争
 
 ### 4. 网络优化
-- **LazyFlushStrategy**：延迟批量刷盘，按时间间隔或缓冲区填充比例触发 flush
+- **LazyFlushStrategy**：延迟批量刷盘，按时间间隔或缓冲区填充比例触发 flush，默认保留批量刷出以降低小响应吞吐开销；可按需设置 `tcpNoDelay=true` 直接刷新
 - **双通道架构**：客户端连接和节点间连接使用独立的 Netty pipeline
+- **非阻塞序列化缓冲池**：`FixedSizeLinkedBufferPool` 不再等待空闲 `LinkedBuffer`，空池直接分配
+
+### 5. 写路径与读路径
+- **最近日志缓存**：追加后的日志对象与 Leader 已解析的 `KeyValuePair` 保存在有界缓存中，提交判断和应用直接复用，日志截断、快照切换时失效
+- **元数据 group commit**：Leader 在复制合并窗口内追加 SET 后只执行一次元数据 `force()`；单节点把追加与提交的元数据更新合并为一次 `force()`
+- **自适应复制**：Leader 在投票节点空闲时立即发起复制，复制在途期间到达的 SET 自然合并到下一批，去掉纯写高并发下的固定窗口等待
+- **读索引批次**：Leader 同一时刻只保留一个探针轮次，轮次进行期间到达的 GET 合并在下一轮；Follower 使用轻量探针响应，不执行日志追加和重复角色初始化
+- **Follower 快速路径**：同任期同 Leader 的 AppendEntries 只刷新心跳，不取消重建选举任务，不输出重复日志
+- **批量块写入**：异步日志和索引按条目/批次构造连续字节后一次写入，脏块入队去重；后台刷盘每次清空队列并合并为一次文件 force，淘汰块同步写回但不在核心线程执行 force
 
 ## 性能测试结果
 
