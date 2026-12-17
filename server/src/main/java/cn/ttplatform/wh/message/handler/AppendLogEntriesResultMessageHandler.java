@@ -62,6 +62,10 @@ public class AppendLogEntriesResultMessageHandler extends AbstractDistributableH
             log.warn("node[{}] is not in cluster.", message.getSourceId());
             return;
         }
+        boolean readAcknowledged = message.getReadRound() > 0;
+        if (readAcknowledged) {
+            endpoint.setLastReadRound(Math.max(endpoint.getLastReadRound(), message.getReadRound()));
+        }
         boolean doReplication = false;
         if (message.isSuccess()) {
             if (endpoint.isMatchComplete()) {
@@ -80,7 +84,20 @@ public class AppendLogEntriesResultMessageHandler extends AbstractDistributableH
             }
         } else {
             doReplication = true;
-            if (endpoint.isMatchComplete()) {
+            if (message.getNextIndexHint() == -1) {
+                log.warn("follower[{}] has a conflicting committed snapshot, step down", message.getSourceId());
+                node.changeToFollower(currentTerm, null, null, 0, 0, 0L);
+                return;
+            }
+            int hint = message.getNextIndexHint();
+            if (hint > context.getDataManager().getIndexOfLastLog() + 1) {
+                log.warn("follower[{}] is ahead of leader log, step down", message.getSourceId());
+                node.changeToFollower(currentTerm, null, null, 0, 0, 0L);
+                return;
+            }
+            if (hint > 0) {
+                endpoint.advanceNextIndex(hint);
+            } else if (endpoint.isMatchComplete()) {
                 endpoint.backoffNextIndex();
             } else {
                 endpoint.updateMatchHelperState(false);
@@ -89,6 +106,9 @@ public class AppendLogEntriesResultMessageHandler extends AbstractDistributableH
         }
         if (doReplication) {
             context.doLogReplication(endpoint, currentTerm);
+        }
+        if (readAcknowledged) {
+            context.tryConfirmReads();
         }
     }
 

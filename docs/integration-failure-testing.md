@@ -16,12 +16,14 @@
 
 已落地进程内三节点故障测试基础设施，并纳入 Maven Failsafe：
 
-- `ClusterElectionIT`：冷启动选主、Leader 停止/恢复。
+- `ClusterElectionIT`：冷启动选主、Leader 停止/恢复、同任期投票持久化、Pre-Vote 不覆盖已投票（EL-07），以及变长节点 ID 缩短后重启恢复正确投票记录。
 - `ClusterReplicationIT`：正常复制、Follower 停止后追日志。
-- `ClusterFaultInjectionIT`：AppendEntries 请求/响应丢失、延迟、Follower 路由、网络分区、未提交日志冲突截断，以及成员变更 SYNCING 阶段的重复请求和 Leader 停止。
-- `ClusterSnapshotIT`：落后节点在 Leader 压缩日志后通过 InstallSnapshot 追平。
+- `ClusterFaultInjectionIT`：AppendEntries 请求/响应丢失、延迟、Follower 路由、网络分区、未提交日志冲突截断、被替换后缀按日志内容应用状态机并回失败、隔离旧 Leader 的线性一致普通 GET 拒绝旧值，以及成员变更 SYNCING 阶段的重复请求和 Leader 停止。
+- `ClusterSnapshotIT`：落后节点在 Leader 压缩日志后通过 InstallSnapshot 追平，快照覆盖的待处理 SET/GET 显式失败并释放限额，Follower 快照领先时通过追加日志而非重复快照收敛。
 - `PersistenceRecoveryIT`：索引文件丢失重建、commitIndex 元数据超前时安全回退、日志尾部截断恢复、NodeState 元数据损坏拒绝启动。
 - `ClusterMembershipIT`：新节点加入、联合配置未提交/已提交时 Leader 中断、Joint Consensus 双多数派分区恢复。
+- `ProcessClusterIT`：真实多进程冷启动、Follower/Leader 终止与重启后的已提交写入恢复。
+- `DistributableCodecTest`、`ConfigValidationTest`、`ServerDuplexChannelHandlerTest`、`ClusterConcurrencyTest`：入站帧长度校验、启动配置校验、`tcpNoDelay` flush 转发与成员表并发读取。
 - `FaultyTransport`：消息和节点间命令均支持丢弃、延迟、重复、双向分区，以及按日志索引阻断 AppendEntries/响应。
 
 当前验证命令：

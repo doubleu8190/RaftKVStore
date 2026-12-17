@@ -6,6 +6,7 @@ import cn.ttplatform.wh.cmd.GetClusterInfoResultCommand;
 import cn.ttplatform.wh.cmd.GetCommand;
 import cn.ttplatform.wh.cmd.GetResultCommand;
 import cn.ttplatform.wh.cmd.KeyValuePair;
+import cn.ttplatform.wh.cmd.RequestFailedCommand;
 import cn.ttplatform.wh.cmd.SetCommand;
 import cn.ttplatform.wh.cmd.SetResultCommand;
 import cn.ttplatform.wh.cmd.factory.ClusterChangeCommandSerializer;
@@ -42,6 +43,7 @@ import cn.ttplatform.wh.handler.SetCommandHandler;
 import cn.ttplatform.wh.message.PreVoteMessage;
 import cn.ttplatform.wh.message.RequestVoteMessage;
 import cn.ttplatform.wh.handler.SyncingCommand;
+import cn.ttplatform.wh.message.AppendLogEntriesMessage;
 import cn.ttplatform.wh.message.handler.AppendLogEntriesMessageHandler;
 import cn.ttplatform.wh.message.handler.AppendLogEntriesResultMessageHandler;
 import cn.ttplatform.wh.message.handler.InstallSnapshotMessageHandler;
@@ -72,7 +74,6 @@ import cn.ttplatform.wh.support.HeapByteBufferPool;
 import cn.ttplatform.wh.support.Message;
 import cn.ttplatform.wh.support.NamedThreadFactory;
 import cn.ttplatform.wh.support.Pool;
-import io.netty.channel.ChannelFuture;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.protostuff.LinkedBuffer;
 
@@ -87,6 +88,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.IntPredicate;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
@@ -117,6 +119,7 @@ public class GlobalContext {
     private final Logger logger = LoggerFactory.getLogger(GlobalContext.class);
     private final Map<Integer, List<GetCommand>> pendingGetCommandMap = new HashMap<>();
     private final Map<Integer, SetCommand> pendingSetCommandMap = new HashMap<>();
+    private final Map<String, ReadRequest> pendingReads = new HashMap<>();
     private final ServerProperties properties;
     private final Pool<LinkedBuffer> linkedBufferPool;
     private final Pool<ByteBuffer> byteBufferPool;
@@ -144,6 +147,7 @@ public class GlobalContext {
     private ScheduledFuture<?> logReplicationScheduledFuture;
     private boolean clusterEnabled;
     private volatile boolean closed;
+    private int readRoundCounter;
 
     public GlobalContext(Node node) {
         this.node = node;
@@ -174,7 +178,9 @@ public class GlobalContext {
                 TimeUnit.SECONDS,
                 new ArrayBlockingQueue<>(2),
                 new NamedThreadFactory("subTask-"),
-                (r, e) -> logger.error("There is currently an executing task, reject this operation."));
+                (r, e) -> {
+                    throw new RejectedExecutionException("the snapshot task queue is full");
+                });
         this.boss = new NioEventLoopGroup(properties.getBossThreads(), new NamedThreadFactory("boss-"));
         this.worker = new NioEventLoopGroup(properties.getWorkerThreads(), new NamedThreadFactory("worker-"));
         this.stateMachine = new StateMachine(this);
@@ -454,13 +460,21 @@ public class GlobalContext {
         applyLogs(dataManager.range(applied + 1, newCommitIndex + 1));
         logger.info("advanceLastApplied, newCommitIndex is {}.", newCommitIndex);
         if (dataManager.shouldGenerateSnapshot(properties.getSnapshotGenerateThreshold())) {
-            boolean result = stateMachine.startGenerating();
-            if (result) {
-                subTaskExecutor.execute(new GenerateSnapshotTask(this, stateMachine.getApplied(), committedConfiguration));
-            } else {
-                // Perhaps the threshold for log snapshot generation should be appropriately increased
-                logger.debug("There is currently an executing task, reject this operation.");
-            }
+            generateSnapshot();
+        }
+    }
+
+    private void generateSnapshot() {
+        if (!stateMachine.startGenerating()) {
+            // Perhaps the threshold for log snapshot generation should be appropriately increased
+            logger.debug("There is currently an executing task, reject this operation.");
+            return;
+        }
+        try {
+            subTaskExecutor.execute(new GenerateSnapshotTask(this, stateMachine.getApplied(), committedConfiguration));
+        } catch (RejectedExecutionException e) {
+            stateMachine.stopGenerating();
+            logger.debug("the snapshot task queue is full, retry on the next commit.");
         }
     }
 
@@ -533,6 +547,7 @@ public class GlobalContext {
             if (stateMachine.getApplied() < lastIncludeIndex) {
                 stateMachine.applySnapshotData(byteBuffer.slice(), lastIncludeIndex);
             }
+            discardPendingCommandsThrough(lastIncludeIndex);
         } finally {
             byteBufferPool.recycle(byteBuffer);
         }
@@ -547,7 +562,7 @@ public class GlobalContext {
             NewConfig stable = cluster.createNewConfig(configuration.getCommand());
             List<EndpointMetaData> members = Optional.ofNullable(stable.getNewConfigs()).orElse(Collections.emptyList());
             cluster.replaceOldConfig(Set.copyOf(members));
-            cluster.getNewConfigMap().clear();
+            cluster.clearNewConfig();
             cluster.setPhase(Phase.STABLE);
         }
         committedConfiguration = configuration;
@@ -672,9 +687,9 @@ public class GlobalContext {
 
     public void cancelUnloggedMembershipChange() {
         if (currentPhase() == Phase.SYNCING) {
-            cluster.getNewConfigMap().clear();
+            cluster.clearNewConfig();
             cluster.setPhase(Phase.STABLE);
-            removeClusterChangeTask();
+            failClusterChangeTask(ErrorMessage.CLUSTER_CHANGE_CANCELLED);
         }
     }
 
@@ -704,11 +719,11 @@ public class GlobalContext {
 
     public void updateConfigurationAfterAppend(int firstChangedIndex, List<Log> entries) {
         if (jointConfigurationIndex >= firstChangedIndex) {
-            cluster.getNewConfigMap().clear();
+            cluster.clearNewConfig();
             cluster.setPhase(Phase.STABLE);
             jointConfigurationIndex = 0;
             newConfigurationIndex = 0;
-            removeClusterChangeTask();
+            failClusterChangeTask(ErrorMessage.CLUSTER_CHANGE_CANCELLED);
         } else if (newConfigurationIndex >= firstChangedIndex) {
             newConfigurationIndex = 0;
             cluster.setPhase(Phase.OLD_NEW);
@@ -739,10 +754,11 @@ public class GlobalContext {
     public boolean updateNewConfig(Set<EndpointMetaData> metaData) {
         AtomicInteger count = new AtomicInteger();
         Map<String, Endpoint> newConfigMap = new HashMap<>();
+        Map<String, Endpoint> previousConfigMap = cluster.getNewConfigMap();
         metaData.forEach(endpointMetaData -> {
             String nodeId = endpointMetaData.getNodeId();
             Endpoint oldEndpoint = cluster.findFromOldConfig(nodeId);
-            Endpoint endpoint = cluster.getNewConfigMap().get(nodeId);
+            Endpoint endpoint = previousConfigMap.get(nodeId);
             if (oldEndpoint == null) {
                 count.getAndIncrement();
             } else if (oldEndpoint.getMetaData().toString().equals(endpointMetaData.toString())) {
@@ -784,35 +800,42 @@ public class GlobalContext {
     }
 
     private void replySetResult(Log log) {
+        byte[] command = log.getCommand();
+        KeyValuePair keyValuePair = kvEntrySerializer.deserialize(command, command.length);
+        stateMachine.set(keyValuePair.getKey(), keyValuePair.getValue());
+        // The reply is correlated with the request that created this index,
+        // but the state that is applied always comes from the committed log
+        // entry.  A leader that lost an uncommitted entry may still hold the
+        // request in the pending map while the index carries another command.
         SetCommand setCmd = pendingSetCommandMap.remove(log.getIndex());
-        KeyValuePair keyValuePair;
-        if (setCmd == null) {
-            byte[] command = log.getCommand();
-            keyValuePair = kvEntrySerializer.deserialize(command, command.length);
-            stateMachine.set(keyValuePair.getKey(), keyValuePair.getValue());
-        } else {
-            keyValuePair = setCmd.getKeyValuePair();
-            stateMachine.set(keyValuePair.getKey(), keyValuePair.getValue());
-            String requestId = setCmd.getId();
-            if (requestId != null) {
-                ChannelFuture channelFuture = channelPool
-                        .reply(requestId, SetResultCommand.builder().id(requestId).result(true).build());
-                if (channelFuture != null) {
-                    channelFuture.addListener(future -> {
-                        if (future.isSuccess()) {
-                            replyGetResult(log.getIndex());
-                        }
-                    });
-                }
-            }
+        if (setCmd == null || setCmd.getId() == null) {
+            return;
         }
+        String requestId = setCmd.getId();
+        channelPool.reply(requestId, SetResultCommand.builder().id(requestId).result(true).build());
     }
 
     private void replyGetResult(int index) {
-        Optional.ofNullable(pendingGetCommandMap.remove(index))
-                .orElse(Collections.emptyList())
-                .forEach(cmd -> channelPool
-                        .reply(cmd.getId(), GetResultCommand.builder().id(cmd.getId()).value(stateMachine.get(cmd.getKey())).build()));
+        List<GetCommand> commands = pendingGetCommandMap.get(index);
+        if (commands == null) {
+            return;
+        }
+        List<GetCommand> remaining = new ArrayList<>();
+        for (GetCommand cmd : commands) {
+            ReadRequest request = pendingReads.get(cmd.getId());
+            if (request == null || request.confirmed) {
+                pendingReads.remove(cmd.getId());
+                channelPool.reply(cmd.getId(), GetResultCommand.builder().id(cmd.getId())
+                        .value(stateMachine.get(cmd.getKey())).build());
+            } else {
+                remaining.add(cmd);
+            }
+        }
+        if (remaining.isEmpty()) {
+            pendingGetCommandMap.remove(index);
+        } else {
+            pendingGetCommandMap.put(index, remaining);
+        }
     }
 
     public void replyGetResult(GetCommand cmd) {
@@ -849,6 +872,85 @@ public class GlobalContext {
         }
     }
 
+    /**
+     * Register a linearizable read.  The leader must receive an AppendEntries
+     * response from a quorum after this request arrived before the local value
+     * can be returned.
+     */
+    public void registerRead(GetCommand command) {
+        int term = node.getTerm();
+        int index = dataManager.getNextIndex() - 1;
+        int round = ++readRoundCounter;
+        ReadRequest request = new ReadRequest(command, index, term, round);
+        pendingReads.put(command.getId(), request);
+        pendingGetCommandMap.computeIfAbsent(index, key -> new ArrayList<>()).add(command);
+        sendReadProbe(round, term);
+        tryConfirmReads();
+    }
+
+    private void sendReadProbe(int round, int term) {
+        cluster.getAllEndpointExceptSelf().forEach(endpoint -> {
+            if (!cluster.isVoter(endpoint.getNodeId())) {
+                return;
+            }
+            Message message = dataManager.createAppendLogEntriesMessage(term, endpoint,
+                    properties.getMaxTransferLogs());
+            if (!(message instanceof AppendLogEntriesMessage appendEntriesMessage)) {
+                return;
+            }
+            appendEntriesMessage.setReadRound(round);
+            sendMessage(appendEntriesMessage, endpoint);
+            endpoint.setReplicating(true);
+            endpoint.setLastHeartBeat(System.currentTimeMillis());
+        });
+    }
+
+    public void tryConfirmReads() {
+        if (closed || !node.isLeader()) {
+            return;
+        }
+        int currentTerm = node.getTerm();
+        List<Integer> replyIndexes = new ArrayList<>();
+        for (ReadRequest request : pendingReads.values()) {
+            if (request.confirmed || request.removed || request.term != currentTerm) {
+                continue;
+            }
+            if (!cluster.hasReplicationQuorum(endpoint -> endpoint.getLastReadRound() >= request.round)) {
+                continue;
+            }
+            request.confirmed = true;
+            if (stateMachine.getApplied() >= request.index) {
+                replyIndexes.add(request.index);
+            }
+        }
+        replyIndexes.forEach(this::replyGetResult);
+    }
+
+    public void failUnconfirmedReads() {
+        List<ReadRequest> failed = new ArrayList<>();
+        for (ReadRequest request : pendingReads.values()) {
+            if (!request.confirmed && !request.removed) {
+                failed.add(request);
+            }
+        }
+        for (ReadRequest request : failed) {
+            removePendingRead(request);
+            replyRequestFailed(request.command.getId(), ErrorMessage.LOG_ENTRY_TRUNCATED);
+        }
+    }
+
+    private void removePendingRead(ReadRequest request) {
+        request.removed = true;
+        pendingReads.remove(request.command.getId());
+        List<GetCommand> commands = pendingGetCommandMap.get(request.index);
+        if (commands != null) {
+            commands.remove(request.command);
+            if (commands.isEmpty()) {
+                pendingGetCommandMap.remove(request.index);
+            }
+        }
+    }
+
     public boolean setCurrentClusterChangeTask(ClusterChangeCommand command) {
         if (clusterChangeCommand != null) {
             logger.info("clusterChangeCommand is not null");
@@ -863,6 +965,22 @@ public class GlobalContext {
         clusterChangeCommand = null;
     }
 
+    /**
+     * Drop the in-flight membership change and answer the client that issued
+     * it.  The change has not reached the log, so no result will ever be
+     * produced for it; without an explicit failure the client can only wait
+     * for its request to time out.
+     */
+    private void failClusterChangeTask(String message) {
+        ClusterChangeCommand task = clusterChangeCommand;
+        clusterChangeCommand = null;
+        if (task == null || task.getId() == null) {
+            return;
+        }
+        channelPool.reply(task.getId(),
+                RequestFailedCommand.builder().id(task.getId()).failedMessage(message).build());
+    }
+
     public int pendingLog(int type, byte[] cmd) {
         Log log = LogFactory.createEntry(type, node.getTerm(), 0, cmd);
         int index = dataManager.pendingLog(log);
@@ -874,6 +992,59 @@ public class GlobalContext {
 
     public void addPendingCommand(int index, SetCommand cmd) {
         pendingSetCommandMap.put(index, cmd);
+    }
+
+    /**
+     * Fail every request that waits for a log index at or after {@code fromIndex}.
+     *
+     * <p>The caller is about to replace that suffix with entries from another
+     * leader, so the original command will never be applied.  Keeping the
+     * request registered would reply with another command's result and hold
+     * the pending-request budget after the client has gone.</p>
+     */
+    public void discardPendingCommands(int fromIndex) {
+        discardPendingCommands(index -> index >= fromIndex);
+    }
+
+    /**
+     * Fail requests whose log index is already covered by a snapshot.  Their
+     * commands can no longer be applied or answered from the live log.
+     */
+    public void discardPendingCommandsThrough(int lastIncludeIndex) {
+        discardPendingCommands(index -> index <= lastIncludeIndex);
+    }
+
+    private void discardPendingCommands(IntPredicate matches) {
+        List<Integer> setIndexes = new ArrayList<>();
+        for (Integer index : pendingSetCommandMap.keySet()) {
+            if (matches.test(index)) {
+                setIndexes.add(index);
+            }
+        }
+        for (Integer index : setIndexes) {
+            SetCommand cmd = pendingSetCommandMap.remove(index);
+            replyRequestFailed(cmd.getId(), ErrorMessage.LOG_ENTRY_TRUNCATED);
+        }
+        List<Integer> getIndexes = new ArrayList<>();
+        for (Integer index : pendingGetCommandMap.keySet()) {
+            if (matches.test(index)) {
+                getIndexes.add(index);
+            }
+        }
+        for (Integer index : getIndexes) {
+            for (GetCommand cmd : pendingGetCommandMap.remove(index)) {
+                pendingReads.remove(cmd.getId());
+                replyRequestFailed(cmd.getId(), ErrorMessage.LOG_ENTRY_TRUNCATED);
+            }
+        }
+    }
+
+    private void replyRequestFailed(String requestId, String message) {
+        if (requestId == null) {
+            return;
+        }
+        channelPool.reply(requestId,
+                RequestFailedCommand.builder().id(requestId).failedMessage(message).build());
     }
 
     public void close() {
@@ -916,6 +1087,22 @@ public class GlobalContext {
             pool.awaitTermination(1, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    private static final class ReadRequest {
+        private final GetCommand command;
+        private final int index;
+        private final int term;
+        private final int round;
+        private boolean confirmed;
+        private boolean removed;
+
+        private ReadRequest(GetCommand command, int index, int term, int round) {
+            this.command = command;
+            this.index = index;
+            this.term = term;
+            this.round = round;
         }
     }
 

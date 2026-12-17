@@ -39,7 +39,6 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ThreadPoolExecutor;
 
 import lombok.Getter;
 import org.slf4j.Logger;
@@ -368,6 +367,7 @@ public class DataManager {
         logFileMetadataRegion.recordCommitIndex(0);
         logFileMetadataRegion.force();
         removeAfter(0);
+        context.discardPendingCommands(0);
         nextIndex = 1;
     }
 
@@ -456,6 +456,9 @@ public class DataManager {
         }
 
         removeAfter(firstConflictingLog.getIndex() - 1);
+        // Requests waiting on the replaced suffix will never see their own
+        // command applied at that index.
+        context.discardPendingCommands(firstConflictingLog.getIndex());
         List<Log> suffix = entries.subList(firstConflictingPosition, entries.size());
         long[] offsets = logOperation.append(suffix);
         logIndexOperation.append(suffix, offsets);
@@ -609,6 +612,25 @@ public class DataManager {
                 && offset <= snapshotSize
                 && message.getChunk().length <= snapshotSize - offset
                 && offset + message.getChunk().length == snapshotSize;
+    }
+
+    /**
+     * A snapshot whose last included index is already covered by the installed
+     * snapshot or by the commit index cannot be installed again.  The leader
+     * only needs to continue with log replication, so the receiver answers the
+     * install request as a completed transfer instead of a failure: a failure
+     * makes the leader restart the transfer at offset zero forever.
+     */
+    public boolean isObsoleteSnapshot(InstallSnapshotMessage message) {
+        if (message == null || message.getChunk() == null) {
+            return false;
+        }
+        int lastIncludeIndex = message.getLastIncludeIndex();
+        return lastIncludeIndex <= snapshot.getLastIncludeIndex() || lastIncludeIndex < commitIndex;
+    }
+
+    public long getSnapshotSize() {
+        return snapshot.size();
     }
 
     /**
@@ -809,14 +831,18 @@ public class DataManager {
                 nextIndex = resultingLastIndex + 1;
                 this.logIndexOperation = newLogIndexOperation;
                 commitIndex = resultingCommitIndex;
-                ThreadPoolExecutor subTaskExecutor = context.getSubTaskExecutor();
-                subTaskExecutor.execute(oldLogOperation::close);
-                subTaskExecutor.execute(oldLogIndexOperation::close);
+                closeOperation(oldLogOperation::close);
+                closeOperation(oldLogIndexOperation::close);
                 Snapshot oldSnapshot = this.snapshot;
                 this.snapshot = new Snapshot(FileConstant.getSnapshotFile(base, lastIncludeIndex, lastIncludeTerm),
                         snapshotFileMetadataRegion, byteBufferPool);
                 oldSnapshot.close();
                 completed = true;
+            } catch (RuntimeException e) {
+                // The task runs on a thread pool, so an escaping exception is
+                // only visible to the default uncaught-exception handler.  Log
+                // it here and let the finally block release the builder.
+                logger.error("failed to finish building snapshot[lastIncludeIndex={}]", lastIncludeIndex, e);
             } finally {
                 finishSnapshotOperation(installingSnapshot);
                 if (completed && onComplete != null && !context.isClosed()) {
@@ -826,6 +852,27 @@ public class DataManager {
             });
         } catch (RejectedExecutionException e) {
             finishSnapshotOperation(installingSnapshot);
+        }
+    }
+
+    /**
+     * Close a replaced file handle off the core thread when possible.  The
+     * snapshot queue is bounded, so a rejection must fall back to closing here
+     * instead of leaving the handle open.
+     */
+    private void closeOperation(Runnable closeTask) {
+        try {
+            context.getSubTaskExecutor().execute(closeTask);
+        } catch (RejectedExecutionException e) {
+            closeQuietly(closeTask);
+        }
+    }
+
+    private void closeQuietly(Runnable closeTask) {
+        try {
+            closeTask.run();
+        } catch (RuntimeException e) {
+            logger.warn("failed to close a replaced log file.", e);
         }
     }
 

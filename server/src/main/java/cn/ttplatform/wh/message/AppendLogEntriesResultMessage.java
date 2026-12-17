@@ -23,6 +23,8 @@ public class AppendLogEntriesResultMessage extends AbstractMessage{
     private int term;
     private int lastLogIndex;
     private boolean success;
+    private int nextIndexHint;
+    private int readRound;
 
     @Override
     public int getType() {

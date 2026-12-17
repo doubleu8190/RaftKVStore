@@ -22,6 +22,7 @@ public class InstallSnapshotResultMessage extends AbstractMessage{
     private boolean done;
     private long offset;
     private boolean success;
+    private int lastIncludeIndex;
 
     @Override
     public int getType() {
@@ -35,6 +36,7 @@ public class InstallSnapshotResultMessage extends AbstractMessage{
             ", done=" + done +
             ", offset=" + offset +
             ", success=" + success +
+            ", lastIncludeIndex=" + lastIncludeIndex +
             '}';
     }
 }

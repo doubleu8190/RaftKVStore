@@ -27,6 +27,7 @@ public class AppendLogEntriesMessage extends AbstractMessage {
     private int preLogTerm;
     private int leaderCommitIndex;
     private List<Log> logs;
+    private int readRound;
 
     public int getLastIndex() {
         return logs == null || logs.isEmpty() ? getPreLogIndex() : logs.get(logs.size() - 1).getIndex();

@@ -4,6 +4,7 @@ import cn.ttplatform.wh.message.InstallSnapshotMessage;
 import cn.ttplatform.wh.message.InstallSnapshotResultMessage;
 import cn.ttplatform.wh.constant.DistributableType;
 import cn.ttplatform.wh.GlobalContext;
+import cn.ttplatform.wh.data.DataManager;
 import cn.ttplatform.wh.role.Role;
 import cn.ttplatform.wh.role.RoleType;
 import cn.ttplatform.wh.support.AbstractDistributableHandler;
@@ -61,22 +62,31 @@ public class InstallSnapshotMessageHandler extends AbstractDistributableHandler 
                                                          java.util.function.Consumer<InstallSnapshotResultMessage> deferredResult) {
         context.rememberLeaderEndpoint(message.getSourceId(), message.getTerm());
         context.getNode().changeToFollower(message.getTerm(), message.getSourceId(), null, 0, 0, System.currentTimeMillis());
-        if (context.getDataManager().isInstalledSnapshot(message)) {
+        DataManager dataManager = context.getDataManager();
+        if (dataManager.isInstalledSnapshot(message)) {
             // The previous final-chunk response may have been lost.  The
             // snapshot is already active, so acknowledge the retry without
             // applying the state machine a second time.
             return successResult(message);
         }
+        if (dataManager.isObsoleteSnapshot(message)) {
+            // The snapshot is already covered by local state.  Reporting a
+            // failure would make the leader restart the transfer at offset
+            // zero and never switch back to log replication.
+            log.info("snapshot[index={}] is already covered locally, ask the leader to continue with logs",
+                    message.getLastIncludeIndex());
+            return installedResult(message);
+        }
         boolean installRes;
         try {
             if (message.isDone()) {
-                installRes = context.getDataManager().installSnapshot(message, () -> {
+                installRes = dataManager.installSnapshot(message, () -> {
                     log.info("install snapshot task is completed, then apply snapshot");
                     context.applySnapshot(message.getLastIncludeIndex());
                     deferredResult.accept(successResult(message));
                 });
             } else {
-                installRes = context.getDataManager().installSnapshot(message);
+                installRes = dataManager.installSnapshot(message);
             }
         } catch (UnsupportedOperationException | IllegalArgumentException e) {
             // means that maybe message is expired or leader had changed but the offset is incorrect.
@@ -101,6 +111,18 @@ public class InstallSnapshotMessageHandler extends AbstractDistributableHandler 
                 .term(message.getTerm())
                 .done(message.isDone())
                 .success(true)
+                .lastIncludeIndex(message.getLastIncludeIndex())
+                .build();
+    }
+
+    private InstallSnapshotResultMessage installedResult(InstallSnapshotMessage message) {
+        DataManager dataManager = context.getDataManager();
+        return InstallSnapshotResultMessage.builder()
+                .offset(dataManager.getSnapshotSize())
+                .term(message.getTerm())
+                .done(true)
+                .success(true)
+                .lastIncludeIndex(dataManager.getLastIncludeIndex())
                 .build();
     }
 }

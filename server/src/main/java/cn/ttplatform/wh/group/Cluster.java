@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import lombok.Getter;
 import lombok.Setter;
@@ -30,15 +31,13 @@ public class Cluster {
     private final NewConfigSerializer newConfigFactory;
     private final OldNewConfigSerializer oldNewConfigFactory;
     private final Map<String, Endpoint> endpointMap;
-    @Setter
-    @Getter
     private Map<String, Endpoint> newConfigMap;
-    @Setter
     @Getter
-    private Phase phase;
     @Setter
+    private volatile Phase phase;
     @Getter
-    private int logSynCompleteState;
+    @Setter
+    private volatile int logSynCompleteState;
 
     public Cluster(GlobalContext context) {
         Set<Endpoint> endpoints = initClusterEndpoints(context.getProperties());
@@ -65,7 +64,19 @@ public class Cluster {
      * @param initLeftEdge  left edge
      * @param initRightEdge right edge
      */
-    public void resetReplicationStates(int initLeftEdge, int initRightEdge) {
+    public synchronized Map<String, Endpoint> getNewConfigMap() {
+        return new HashMap<>(newConfigMap);
+    }
+
+    public synchronized void setNewConfigMap(Map<String, Endpoint> newConfigMap) {
+        this.newConfigMap = new HashMap<>(newConfigMap);
+    }
+
+    public synchronized void clearNewConfig() {
+        newConfigMap.clear();
+    }
+
+    public synchronized void resetReplicationStates(int initLeftEdge, int initRightEdge) {
         endpointMap.forEach((id, endpoint) -> endpoint.resetReplicationState(initLeftEdge, initRightEdge));
         if (phase != Phase.STABLE) {
             newConfigMap.forEach((id, endpoint) -> endpoint.resetReplicationState(initLeftEdge, initRightEdge));
@@ -78,7 +89,7 @@ public class Cluster {
         return map;
     }
 
-    public Endpoint find(String nodeId) {
+    public synchronized Endpoint find(String nodeId) {
         if (phase == Phase.STABLE) {
             return endpointMap.get(nodeId);
         }
@@ -88,35 +99,35 @@ public class Cluster {
         return endpointMap.getOrDefault(nodeId, newConfigMap.get(nodeId));
     }
 
-    public Endpoint findFromOldConfig(String nodeId) {
+    public synchronized Endpoint findFromOldConfig(String nodeId) {
         return endpointMap.get(nodeId);
     }
 
-    public String getOldConfigStr() {
+    public synchronized String getOldConfigStr() {
         return formatConfig(endpointMap.values());
     }
 
-    public String getNewConfigStr() {
+    public synchronized String getNewConfigStr() {
         return formatConfig(newConfigMap.values());
     }
 
-    public int getOldConfigSize() {
+    public synchronized int getOldConfigSize() {
         return endpointMap.size();
     }
 
-    public int getNewConfigSize() {
+    public synchronized int getNewConfigSize() {
         return newConfigMap.size();
     }
 
-    public boolean inNewConfig(String nodeId) {
+    public synchronized boolean inNewConfig(String nodeId) {
         return newConfigMap.containsKey(nodeId);
     }
 
-    public boolean inOldConfig(String nodeId) {
+    public synchronized boolean inOldConfig(String nodeId) {
         return endpointMap.containsKey(nodeId);
     }
 
-    public boolean isVoter(String nodeId) {
+    public synchronized boolean isVoter(String nodeId) {
         return switch (phase) {
             case STABLE, SYNCING -> inOldConfig(nodeId);
             case OLD_NEW -> inOldConfig(nodeId) || inNewConfig(nodeId);
@@ -124,7 +135,7 @@ public class Cluster {
         };
     }
 
-    public boolean hasVotingMajority(int oldVotes, int newVotes) {
+    public synchronized boolean hasVotingMajority(int oldVotes, int newVotes) {
         boolean oldMajority = oldVotes > getOldConfigSize() / 2;
         boolean newMajority = newVotes > getNewConfigSize() / 2;
         return switch (phase) {
@@ -134,15 +145,33 @@ public class Cluster {
         };
     }
 
-    public void exchangeConfig() {
+    public synchronized boolean hasReplicationQuorum(Predicate<Endpoint> acknowledged) {
+        int oldVotes = (int) endpointMap.entrySet().stream()
+                .filter(entry -> selfId.equals(entry.getKey()) || acknowledged.test(entry.getValue()))
+                .count();
+        int newVotes = (int) newConfigMap.entrySet().stream()
+                .filter(entry -> selfId.equals(entry.getKey()) || acknowledged.test(entry.getValue()))
+                .count();
+        return hasVotingMajority(oldVotes, newVotes);
+    }
+
+    public synchronized void exchangeConfig() {
         endpointMap.clear();
         endpointMap.putAll(newConfigMap);
         newConfigMap.clear();
     }
 
-    public boolean syncingCompleted() {
+    public synchronized boolean syncingCompleted() {
         for (Entry<String, Endpoint> entry : newConfigMap.entrySet()) {
-            if (!selfId.equals(entry.getKey()) && find(entry.getKey()).getMatchIndex() < logSynCompleteState) {
+            String nodeId = entry.getKey();
+            // Existing members keep their replication state from the current
+            // term and are not the target of this phase.  Requiring them to
+            // reach the sync index makes the change stall whenever one of them
+            // is unreachable, although only the new members must catch up.
+            if (selfId.equals(nodeId) || endpointMap.containsKey(nodeId)) {
+                continue;
+            }
+            if (entry.getValue().getMatchIndex() < logSynCompleteState) {
                 log.info("log syn is uncompleted, node is {}, logSynCompleteState is {}.", entry, logSynCompleteState);
                 return false;
             }
@@ -150,7 +179,7 @@ public class Cluster {
         return true;
     }
 
-    public List<Endpoint> getAllEndpointExceptSelf() {
+    public synchronized List<Endpoint> getAllEndpointExceptSelf() {
         List<Endpoint> result = new ArrayList<>();
         endpointMap.forEach((id, endpoint) -> {
             if (!selfId.equals(id)) {
@@ -167,21 +196,21 @@ public class Cluster {
         return result;
     }
 
-    public List<EndpointMetaData> getAllEndpointMetaData() {
+    public synchronized List<EndpointMetaData> getAllEndpointMetaData() {
         List<EndpointMetaData> result = new ArrayList<>();
         endpointMap.forEach((id, endpoint) -> result.add(endpoint.getMetaData()));
         return result;
     }
 
-    public int getNewCommitIndexFromNewConfig() {
+    public synchronized int getNewCommitIndexFromNewConfig() {
         return getNewCommitIndexFrom(newConfigMap);
     }
 
-    public int getNewCommitIndexFromOldConfig() {
+    public synchronized int getNewCommitIndexFromOldConfig() {
         return getNewCommitIndexFrom(endpointMap);
     }
 
-    public int getNewCommitIndexFrom(Map<String, Endpoint> endpointMap) {
+    public synchronized int getNewCommitIndexFrom(Map<String, Endpoint> endpointMap) {
         List<Endpoint> endpoints = new ArrayList<>(endpointMap.size());
         endpointMap.forEach((id, endpoint) -> {
             if (!selfId.equals(id)) {
@@ -218,7 +247,7 @@ public class Cluster {
      * be replaced by the old set carried in that log; retaining the bootstrap
      * pair would make quorum calculations and the next configuration incorrect.</p>
      */
-    public void replaceOldConfig(Set<EndpointMetaData> metaData) {
+    public synchronized void replaceOldConfig(Set<EndpointMetaData> metaData) {
         Map<String, Endpoint> replacement = new HashMap<>();
         if (metaData != null) {
             metaData.forEach(endpointMetaData -> {
@@ -244,7 +273,7 @@ public class Cluster {
         return newConfigFactory.deserialize(config, config.length);
     }
 
-    public byte[] getOldNewConfigBytes() {
+    public synchronized byte[] getOldNewConfigBytes() {
         Set<EndpointMetaData> oldConfigs = new HashSet<>(endpointMap.size());
         endpointMap.forEach((id, endpoint) -> oldConfigs.add(endpoint.getMetaData()));
         Set<EndpointMetaData> newConfigs = new HashSet<>(newConfigMap.size());
@@ -253,11 +282,11 @@ public class Cluster {
         return oldNewConfigFactory.serialize(oldNewConfig);
     }
 
-    public byte[] getStableConfigBytes() {
+    public synchronized byte[] getStableConfigBytes() {
         return newConfigFactory.serialize(new NewConfig(getAllEndpointMetaData()));
     }
 
-    public byte[] getNewConfigBytes() {
+    public synchronized byte[] getNewConfigBytes() {
         List<EndpointMetaData> newConfigs = new ArrayList<>(newConfigMap.size());
         newConfigMap.forEach((id, endpoint) -> newConfigs.add(endpoint.getMetaData()));
         NewConfig newConfig = new NewConfig(newConfigs);

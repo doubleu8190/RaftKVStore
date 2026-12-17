@@ -23,7 +23,6 @@ public class GetCommandHandler extends AbstractDistributableHandler {
 
     @Override
     public void doHandleInClusterMode(Distributable distributable) {
-        int nextIndex = context.getDataManager().getNextIndex();
         GetCommand command = (GetCommand) distributable;
         if (command.isLocalOnly()) {
             // This is intentionally a raw local diagnostic read.  Unlike the
@@ -32,8 +31,7 @@ public class GetCommandHandler extends AbstractDistributableHandler {
             context.replyGetResult(command);
             return;
         }
-        int key = nextIndex - 1;
-        context.addGetTasks(key, command);
+        context.registerRead(command);
     }
 
     @Override

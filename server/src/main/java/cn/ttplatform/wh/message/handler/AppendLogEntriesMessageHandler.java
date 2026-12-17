@@ -46,7 +46,7 @@ public class AppendLogEntriesMessageHandler extends AbstractDistributableHandler
         int currentTerm = role.getTerm();
         if (term < currentTerm) {
             log.info("receive append entries message with term {}, current term is {}, ignore", term, currentTerm);
-            return new AppendLogEntriesResultMessage(currentTerm, message.getLastIndex(), false);
+            return result(message, currentTerm, false, 0);
         }
         if (role.getType() == RoleType.LEADER && term == currentTerm) {
             log.warn("receive append entries message from another leader {}, step down to follower", message.getSourceId());
@@ -69,7 +69,7 @@ public class AppendLogEntriesMessageHandler extends AbstractDistributableHandler
         int preLogIndex = message.getPreLogIndex();
         boolean checkIndexAndTermIfMatched = dataManager.checkIndexAndTermIfMatched(preLogIndex, message.getPreLogTerm());
         if (checkIndexAndTermIfMatched && !message.isMatchComplete()) {
-            return new AppendLogEntriesResultMessage(term, message.getLastIndex(), true);
+            return result(message, term, true, 0);
         }
         if (checkIndexAndTermIfMatched) {
             log.debug("checkIndexAndTerm Matched");
@@ -79,7 +79,7 @@ public class AppendLogEntriesMessageHandler extends AbstractDistributableHandler
                 // is already committed locally.  Never overwrite committed
                 // state; report the conflict so the sender can discard the
                 // stale replication state.
-                return new AppendLogEntriesResultMessage(term, message.getLastIndex(), false);
+                return result(message, term, false, 0);
             }
             if (firstChangedIndex > 0) {
                 context.updateConfigurationAfterAppend(firstChangedIndex, message.getLogs());
@@ -90,9 +90,32 @@ public class AppendLogEntriesMessageHandler extends AbstractDistributableHandler
                 context.getDataManager().advanceCommitIndex(newCommitIndex);
                 context.advanceLastApplied(newCommitIndex);
             }
-            return new AppendLogEntriesResultMessage(term, message.getLastIndex(), true);
+            return result(message, term, true, 0);
         }
-        return new AppendLogEntriesResultMessage(term, message.getLastIndex(), false);
+        return result(message, term, false, nextIndexHint(dataManager, preLogIndex));
+    }
+
+    private AppendLogEntriesResultMessage result(AppendLogEntriesMessage message, int term,
+                                                 boolean success, int nextIndexHint) {
+        return AppendLogEntriesResultMessage.builder()
+                .term(term)
+                .lastLogIndex(message.getLastIndex())
+                .success(success)
+                .nextIndexHint(nextIndexHint)
+                .readRound(message.getReadRound())
+                .build();
+    }
+
+    private int nextIndexHint(DataManager dataManager, int preLogIndex) {
+        int lastIncludeIndex = dataManager.getLastIncludeIndex();
+        if (preLogIndex < lastIncludeIndex) {
+            return lastIncludeIndex + 1;
+        }
+        if (preLogIndex == lastIncludeIndex) {
+            return -1;
+        }
+        int localLastIndex = dataManager.getIndexOfLastLog();
+        return preLogIndex > localLastIndex ? localLastIndex + 1 : 0;
     }
 
 }

@@ -1,11 +1,15 @@
 package cn.ttplatform.wh.config;
 
 import cn.ttplatform.wh.exception.OperateFileException;
+import cn.ttplatform.wh.group.EndpointMetaData;
+import cn.ttplatform.wh.support.DistributableCodec;
 import io.netty.channel.EventLoopGroup;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.util.HashSet;
 import java.util.Properties;
+import java.util.Set;
 import lombok.Data;
 
 /**
@@ -14,6 +18,9 @@ import lombok.Data;
  */
 @Data
 public class ServerProperties {
+
+    // 单个快照分片帧需落在 64 MiB 内容上限内，配置上限取一半预留序列化元数据空间。
+    public static final int MAX_TRANSFER_SIZE = DistributableCodec.MAX_FRAME_CONTENT_LENGTH / 2;
 
     /**
      * an unique id
@@ -142,6 +149,108 @@ public class ServerProperties {
      * new SET requests to apply backpressure.
      */
     private int maxPendingSetCommands;
+
+    public void validate() {
+        EndpointMetaData.validateNodeId(nodeId);
+        if (mode == null) {
+            throw new IllegalArgumentException("mode must not be null");
+        }
+        EndpointMetaData.validateHost(host);
+        EndpointMetaData.validatePort(port, "port");
+        EndpointMetaData.validateHost(connectorHost);
+        EndpointMetaData.validatePort(connectorPort, "connectorPort");
+        requirePositive(bossThreads, "bossThreads");
+        requirePositive(workerThreads, "workerThreads");
+        requirePositive(backlog, "backlog");
+        requirePositive(minElectionTimeout, "minElectionTimeout");
+        requirePositive(maxElectionTimeout, "maxElectionTimeout");
+        if (maxElectionTimeout <= minElectionTimeout) {
+            throw new IllegalArgumentException("maxElectionTimeout must be greater than minElectionTimeout");
+        }
+        requireNonNegative(logReplicationDelay, "logReplicationDelay");
+        requirePositive(logReplicationInterval, "logReplicationInterval");
+        requireNonNegative(logReplicationCoalesceInterval, "logReplicationCoalesceInterval");
+        if (base == null || base.getPath().isBlank()) {
+            throw new IllegalArgumentException("base must not be blank");
+        }
+        requireNonNegative(snapshotGenerateThreshold, "snapshotGenerateThreshold");
+        requirePositive(maxTransferLogs, "maxTransferLogs");
+        if (maxTransferSize <= 0 || maxTransferSize > MAX_TRANSFER_SIZE) {
+            throw new IllegalArgumentException(
+                "maxTransferSize must be between 1 and " + MAX_TRANSFER_SIZE + ", got " + maxTransferSize);
+        }
+        requirePositive(linkedBuffPoolSize, "linkedBuffPoolSize");
+        requireNonNegative(readIdleTimeout, "readIdleTimeout");
+        requireNonNegative(writeIdleTimeout, "writeIdleTimeout");
+        requireNonNegative(allIdleTimeout, "allIdleTimeout");
+        requirePositive(byteBufferPoolSize, "byteBufferPoolSize");
+        requirePositive(byteBufferSizeLimit, "byteBufferSizeLimit");
+        requirePositive(blockCacheSize, "blockCacheSize");
+        requirePositive(blockSize, "blockSize");
+        requirePositive(blockFlushInterval, "blockFlushInterval");
+        requirePositive(logIndexCacheSize, "logIndexCacheSize");
+        requirePositive(lazyFlushInterval, "lazyFlushInterval");
+        if (!Double.isFinite(lazyFlushThreshold) || lazyFlushThreshold <= 0) {
+            throw new IllegalArgumentException(
+                "lazyFlushThreshold must be a positive finite number, got " + lazyFlushThreshold);
+        }
+        if (maxPendingSetCommands < 1) {
+            throw new IllegalArgumentException(
+                "maxPendingSetCommands must be at least 1, got " + maxPendingSetCommands);
+        }
+        validateClusterInfo();
+    }
+
+    private void validateClusterInfo() {
+        if (mode != RunMode.CLUSTER) {
+            return;
+        }
+        if (clusterInfo == null || clusterInfo.isEmpty()) {
+            throw new IllegalArgumentException("clusterInfo must not be empty in CLUSTER mode");
+        }
+        String[] entries = clusterInfo.split(" ", -1);
+        Set<String> nodeIds = new HashSet<>();
+        for (String entry : entries) {
+            if (entry.isEmpty()) {
+                throw new IllegalArgumentException("illegal clusterInfo [" + clusterInfo + "]: empty node entry");
+            }
+            EndpointMetaData metaData;
+            try {
+                metaData = new EndpointMetaData(entry);
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException(
+                    "illegal clusterInfo [" + clusterInfo + "]: " + e.getMessage(), e);
+            }
+            if (!nodeIds.add(metaData.getNodeId())) {
+                throw new IllegalArgumentException(
+                    "illegal clusterInfo [" + clusterInfo + "]: duplicate nodeId [" + metaData.getNodeId() + "]");
+            }
+        }
+    }
+
+    private static void requirePositive(int value, String name) {
+        if (value <= 0) {
+            throw new IllegalArgumentException(name + " must be positive, got " + value);
+        }
+    }
+
+    private static void requireNonNegative(int value, String name) {
+        if (value < 0) {
+            throw new IllegalArgumentException(name + " must not be negative, got " + value);
+        }
+    }
+
+    private static void requirePositive(long value, String name) {
+        if (value <= 0) {
+            throw new IllegalArgumentException(name + " must be positive, got " + value);
+        }
+    }
+
+    private static void requireNonNegative(long value, String name) {
+        if (value < 0) {
+            throw new IllegalArgumentException(name + " must not be negative, got " + value);
+        }
+    }
 
     public ServerProperties() {
         Properties properties = new Properties();

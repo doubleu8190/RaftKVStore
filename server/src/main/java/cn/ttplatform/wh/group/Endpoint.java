@@ -32,6 +32,7 @@ public class Endpoint implements Comparable<Endpoint> {
     private long lastHeartBeat;
     private boolean replicating;
     private boolean matchComplete;
+    private int lastReadRound;
 
     public Endpoint(String metaData) {
         this.metaData = new EndpointMetaData(metaData);
@@ -65,6 +66,11 @@ public class Endpoint implements Comparable<Endpoint> {
         if (nextIndex > 0) {
             nextIndex--;
         }
+    }
+
+    public void advanceNextIndex(int nextIndex) {
+        matchComplete = true;
+        this.nextIndex = nextIndex;
     }
 
     public int getNextIndex() {

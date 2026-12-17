@@ -18,12 +18,15 @@ import cn.ttplatform.wh.data.log.Log;
 import cn.ttplatform.wh.group.FaultyTransport;
 import cn.ttplatform.wh.group.Phase;
 import cn.ttplatform.wh.support.ClientException;
+import cn.ttplatform.wh.support.ResponseFuture;
 import cn.ttplatform.wh.integration.support.TestCluster;
 
 import java.time.Duration;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 import org.junit.After;
 import org.junit.Rule;
@@ -243,6 +246,122 @@ public class ClusterFaultInjectionIT {
         assertTrue("old leader's replacement entry was not replicated", foundNewValue);
         assertFalse("old leader retained the conflicting uncommitted entry", foundOldValue);
         assertTrue(oldLeader.getContext().getDataManager().getCommitIndex() >= conflictingIndex);
+    }
+
+    /**
+     * An uncommitted suffix that is replaced by another leader's entries used
+     * to be applied from the pending request map, which still held the old
+     * command.  The state machine and the log then disagreed permanently.  The
+     * requests waiting on that suffix must be failed instead of answered with
+     * another command's effect.
+     */
+    @Test
+    public void shouldApplyReplacedSuffixFromLogNotFromPendingRequests() {
+        nodes = TestCluster.startThreeNodes(temporaryFolder.getRoot().toPath(), BASE_CLIENT_PORT, BASE_CONNECTOR_PORT);
+        Node oldLeader = awaitExactlyOneLeader(nodes, WAIT);
+        transports.addAll(TestCluster.installFaultyTransports(nodes));
+        int firstConflictIndex = oldLeader.getContext().getDataManager().getNextIndex();
+
+        Set<String> majorityIds = nodes.stream()
+                .filter(node -> node != oldLeader)
+                .map(Node::getSelfId)
+                .collect(Collectors.toSet());
+        TestCluster.partition(transports, Set.of(oldLeader.getSelfId()), majorityIds);
+
+        DefaultRaftKVClient isolatedClient = new DefaultRaftKVClient();
+        ResponseFuture<String> staleRead;
+        try {
+            isolatedClient.connect("127.0.0.1", oldLeader.getProperties().getPort());
+            assertThrows(ClientException.class, () ->
+                    isolatedClient.setSync("stale-key", "old-1", 500, TimeUnit.MILLISECONDS));
+            assertThrows(ClientException.class, () ->
+                    isolatedClient.setSync("stale-key", "old-2", 500, TimeUnit.MILLISECONDS));
+            staleRead = isolatedClient.get("stale-key", 30_000L);
+
+            awaitPendingRead(oldLeader);
+            assertEquals(2, oldLeader.getContext().getPendingSetCommandMap().size());
+            assertEquals(firstConflictIndex + 1,
+                    oldLeader.getContext().getPendingSetCommandMap().keySet().stream()
+                            .mapToInt(Integer::intValue).max().orElse(-1));
+
+            List<Node> majority = nodes.stream().filter(node -> node != oldLeader).toList();
+            Node newLeader = awaitExactlyOneLeader(majority, WAIT);
+            RaftKVClient majorityClient = new DefaultRaftKVClient();
+            try {
+                majorityClient.connect("127.0.0.1", newLeader.getProperties().getPort());
+                assertTrue(majorityClient.setSync("stale-key", "new", 5, TimeUnit.SECONDS));
+            } finally {
+                majorityClient.close();
+            }
+            awaitAllStateValues(majority, "stale-key", "new", WAIT);
+
+            transports.forEach(FaultyTransport::healAll);
+            awaitAllStateValues(nodes, "stale-key", "new", WAIT);
+
+            ExecutionException rejectedRead = assertThrows(ExecutionException.class,
+                    () -> staleRead.get(10, TimeUnit.SECONDS));
+            assertTrue(String.valueOf(rejectedRead.getCause().getMessage()).contains("replaced"));
+
+            assertTrue("pending set requests must be released when the suffix is replaced",
+                    oldLeader.getContext().getPendingSetCommandMap().isEmpty());
+            assertTrue("pending read requests must be released when the suffix is replaced",
+                    oldLeader.getContext().getPendingGetCommandMap().isEmpty());
+
+            DataManager oldLeaderData = oldLeader.getContext().getDataManager();
+            Log replaced = oldLeaderData.getLog(firstConflictIndex + 1);
+            assertNotNull(replaced);
+            assertEquals(Log.SET, replaced.getType());
+            KeyValuePair value = oldLeader.getContext().getKvEntrySerializer()
+                    .deserialize(replaced.getCommand(), replaced.getCommand().length);
+            assertEquals("new", value.getValue());
+        } finally {
+            isolatedClient.close();
+        }
+    }
+
+    private static void awaitPendingRead(Node node) {
+        long deadline = System.nanoTime() + WAIT.toNanos();
+        while (System.nanoTime() < deadline) {
+            if (!node.getContext().getPendingGetCommandMap().isEmpty()) {
+                return;
+            }
+            sleep(20);
+        }
+        fail("the isolated leader did not register the pending read");
+    }
+
+    @Test
+    public void shouldNotServeStaleOrdinaryReadFromIsolatedLeader() {
+        nodes = TestCluster.startThreeNodes(temporaryFolder.getRoot().toPath(), BASE_CLIENT_PORT, BASE_CONNECTOR_PORT);
+        Node oldLeader = awaitExactlyOneLeader(nodes, WAIT);
+        transports.addAll(TestCluster.installFaultyTransports(nodes));
+        List<Node> majority = nodes.stream().filter(node -> node != oldLeader).toList();
+
+        DefaultRaftKVClient oldLeaderClient = new DefaultRaftKVClient();
+        try {
+            oldLeaderClient.connect("127.0.0.1", oldLeader.getProperties().getPort());
+            assertTrue(oldLeaderClient.setSync("linearizable-read", "old", 5, TimeUnit.SECONDS));
+            awaitAllStateValues(nodes, "linearizable-read", "old", WAIT);
+
+            TestCluster.partition(transports, Set.of(oldLeader.getSelfId()),
+                    majority.stream().map(Node::getSelfId).collect(Collectors.toSet()));
+            Node newLeader = awaitExactlyOneLeader(majority, WAIT);
+            try (DefaultRaftKVClient majorityClient = new DefaultRaftKVClient()) {
+                majorityClient.connect("127.0.0.1", newLeader.getProperties().getPort());
+                assertTrue(majorityClient.setSync("linearizable-read", "new", 5, TimeUnit.SECONDS));
+            }
+            awaitAllStateValues(majority, "linearizable-read", "new", WAIT);
+
+            ResponseFuture<String> staleRead = oldLeaderClient.get("linearizable-read", 1_000L);
+            assertThrows(ClientException.class, () -> staleRead.getSync(3, TimeUnit.SECONDS));
+
+            transports.forEach(FaultyTransport::healAll);
+            awaitAllStateValues(nodes, "linearizable-read", "new", WAIT);
+            assertEquals("a read after the former leader steps down must be redirected to the new leader",
+                    "new", oldLeaderClient.getSync("linearizable-read", 5, TimeUnit.SECONDS));
+        } finally {
+            oldLeaderClient.close();
+        }
     }
 
     private static void sleep(long millis) {

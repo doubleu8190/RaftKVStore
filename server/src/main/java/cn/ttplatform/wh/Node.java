@@ -16,6 +16,8 @@ import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 
+import java.util.Objects;
+
 import static cn.ttplatform.wh.data.FileConstant.*;
 import static java.nio.file.StandardOpenOption.*;
 
@@ -39,6 +41,7 @@ public class Node {
     private final Server server;
 
     public Node(ServerProperties properties) {
+        properties.validate();
         this.properties = properties;
         this.selfId = properties.getNodeId();
         this.mode = properties.getMode();
@@ -109,6 +112,14 @@ public class Node {
         return role.getTerm();
     }
 
+    /**
+     * The vote recorded for the current term on disk.  Exposed so callers can
+     * distinguish the durable election record from the in-memory role.
+     */
+    public String getPersistedVoteTo() {
+        return nodeState.getVoteTo();
+    }
+
     public boolean isLeader() {
         return role instanceof Leader;
     }
@@ -139,19 +150,22 @@ public class Node {
         }
         if (isLeader()) {
             context.cancelUnloggedMembershipChange();
+            context.failUnconfirmedReads();
         }
         int voteCounts = getVoteCounts(oldVoteCounts, newVoteCounts);
+        // Within one term a follower must keep the vote it already granted.
+        // Clearing it here (or losing it across a restart) lets the same term
+        // grant a second vote to a different candidate.
+        String nextVoteTo = voteTo;
+        if (nextVoteTo == null && term == role.getTerm()) {
+            nextVoteTo = nodeState.getVoteTo();
+        }
+        persistNodeState(term, nextVoteTo);
         Follower follower;
         if (role.getType() != RoleType.FOLLOWER) {
-            nodeState.setCurrentTerm(term);
-            nodeState.setVoteTo(voteTo);
             roleCache.recycle(role);
             follower = roleCache.getFollower();
         } else {
-            if (term != role.getTerm()) {
-                nodeState.setCurrentTerm(term);
-                nodeState.setVoteTo(voteTo);
-            }
             follower = (Follower) role;
             role.cancelTask();
         }
@@ -159,10 +173,23 @@ public class Node {
         follower.setScheduledFuture(context.electionTimeoutTask());
         follower.setLeaderId(leaderId);
         follower.setPreVoteCounts(voteCounts);
-        follower.setVoteTo(voteTo);
+        follower.setVoteTo(nextVoteTo);
         follower.setLastHeartBeat(lastHeartBeat);
         this.role = follower;
         log.info("node[{}] become follower in term[{}], leaderId[{}]", selfId, term, leaderId);
+    }
+
+    /**
+     * Write {@code term} and {@code voteTo} before the new role becomes
+     * visible.  Both fields form one election record, so a restart must never
+     * observe a term without the vote that was granted in it.
+     */
+    private void persistNodeState(int term, String voteTo) {
+        boolean termChanged = term != nodeState.getCurrentTerm();
+        if (!termChanged && Objects.equals(voteTo, nodeState.getVoteTo())) {
+            return;
+        }
+        nodeState.setState(term, voteTo);
     }
 
     public void changeToCandidate(int term, int oldVoteCounts, int newVoteCounts) {
@@ -170,18 +197,13 @@ public class Node {
             return;
         }
         int voteCounts = getVoteCounts(oldVoteCounts, newVoteCounts);
+        persistNodeState(term, selfId);
         Candidate candidate;
         if (role.getType() != RoleType.CANDIDATE) {
-            nodeState.setCurrentTerm(term);
-            nodeState.setVoteTo(null);
             roleCache.recycle(role);
             candidate = roleCache.getCandidate();
 
         } else {
-            if (term != role.getTerm()) {
-                nodeState.setCurrentTerm(term);
-                nodeState.setVoteTo(null);
-            }
             candidate = (Candidate) role;
             candidate.cancelTask();
         }
@@ -196,17 +218,12 @@ public class Node {
         if (!start || context.isClosed()) {
             return;
         }
+        persistNodeState(term, selfId);
         Leader leader;
         if (role.getType() != RoleType.LEADER) {
-            nodeState.setCurrentTerm(term);
-            nodeState.setVoteTo(null);
             roleCache.recycle(role);
             leader = roleCache.getLeader();
         } else {
-            if (term != role.getTerm()) {
-                nodeState.setCurrentTerm(term);
-                nodeState.setVoteTo(null);
-            }
             leader = (Leader) role;
             leader.cancelTask();
         }
@@ -271,9 +288,7 @@ public class Node {
          * @param term Current node's term
          */
         public void setCurrentTerm(int term) {
-            mappedByteBuffer.putInt(TERM_POSITION, term);
-            mappedByteBuffer.force();
-            this.term = term;
+            writeTermAndVote(term, getVoteTo());
         }
 
         /**
@@ -296,41 +311,57 @@ public class Node {
          * @param voteTo the node id that vote for
          */
         public void setVoteTo(String voteTo) {
-            if (voteTo == null || voteTo.isEmpty()) {
-                spaceSize = VOTE_TO_POSITION;
-                mappedByteBuffer.putInt(SIZE_POSITION, spaceSize);
-                this.voteTo = null;
-                mappedByteBuffer.force();
-                return;
-            }
-            byte[] voteToBytes = voteTo.getBytes(StandardCharsets.UTF_8);
+            writeTermAndVote(getCurrentTerm(), voteTo);
+        }
+
+        public void setState(int term, String voteTo) {
+            writeTermAndVote(term, voteTo);
+        }
+
+        private void writeTermAndVote(int newTerm, String voteTo) {
+            byte[] voteToBytes = voteTo == null || voteTo.isEmpty()
+                    ? new byte[0] : voteTo.getBytes(StandardCharsets.UTF_8);
             if (voteToBytes.length > NODE_STATE_SPACE_SIZE - VOTE_TO_POSITION) {
                 throw new IllegalArgumentException("the length of node id can not be greater than 120 bytes.");
             }
-            mappedByteBuffer.position(VOTE_TO_POSITION);
-            mappedByteBuffer.put(voteToBytes);
-            int newSpaceSize = Math.max(spaceSize, VOTE_TO_POSITION + voteToBytes.length);
-            updateSpaceSize(newSpaceSize - spaceSize);
+            int oldVoteLength = Math.max(0, spaceSize - VOTE_TO_POSITION);
+            for (int index = voteToBytes.length; index < oldVoteLength; index++) {
+                mappedByteBuffer.put(VOTE_TO_POSITION + index, (byte) 0);
+            }
+            mappedByteBuffer.putInt(TERM_POSITION, newTerm);
+            if (voteToBytes.length > 0) {
+                mappedByteBuffer.position(VOTE_TO_POSITION);
+                mappedByteBuffer.put(voteToBytes);
+            }
+            int newSpaceSize = VOTE_TO_POSITION + voteToBytes.length;
+            mappedByteBuffer.putInt(SIZE_POSITION, newSpaceSize);
             mappedByteBuffer.force();
-            this.voteTo = voteTo;
+            this.spaceSize = newSpaceSize;
+            this.term = newTerm;
+            this.voteTo = voteToBytes.length == 0 ? null : voteTo;
         }
 
         /**
          * Get {@code voteTo} from file, memory etc, when node restart
          *
-         * @return the node id that vote for
+         * @return the node id that vote for, null when no vote was recorded
          */
         public String getVoteTo() {
             if (voteTo != null) {
                 return voteTo;
             }
-            if (spaceSize < VOTE_TO_POSITION) {
+            if (spaceSize <= VOTE_TO_POSITION) {
                 return null;
             }
             byte[] voteToBytes = new byte[spaceSize - VOTE_TO_POSITION];
             mappedByteBuffer.position(VOTE_TO_POSITION);
             mappedByteBuffer.get(voteToBytes);
-            voteTo = new String(voteToBytes, StandardCharsets.UTF_8);
+            int length = voteToBytes.length;
+            while (length > 0 && voteToBytes[length - 1] == 0) {
+                length--;
+            }
+            String recorded = new String(voteToBytes, 0, length, StandardCharsets.UTF_8);
+            voteTo = recorded.isEmpty() ? null : recorded;
             return voteTo;
         }
 

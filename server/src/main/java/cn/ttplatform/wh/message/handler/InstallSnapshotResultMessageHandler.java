@@ -51,7 +51,17 @@ public class InstallSnapshotResultMessageHandler extends AbstractDistributableHa
         Message installSnapshotMessage;
         if (message.isSuccess()) {
             if (message.isDone()) {
-                endpoint.updateReplicationState(context.getDataManager().getLastIncludeIndex());
+                int localLastLogIndex = context.getDataManager().getIndexOfLastLog();
+                int acknowledgedIndex = message.getLastIncludeIndex() > 0
+                        ? message.getLastIncludeIndex()
+                        : context.getDataManager().getLastIncludeIndex();
+                if (acknowledgedIndex > localLastLogIndex) {
+                    log.warn("follower[{}] has a snapshot[index={}] ahead of leader last log[{}], step down",
+                            message.getSourceId(), acknowledgedIndex, localLastLogIndex);
+                    node.changeToFollower(currentTerm, null, null, 0, 0, 0L);
+                    return;
+                }
+                endpoint.updateReplicationState(acknowledgedIndex);
                 context.doLogReplication(endpoint, currentTerm);
                 return;
             } else {

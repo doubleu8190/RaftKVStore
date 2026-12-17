@@ -2,6 +2,7 @@ package cn.ttplatform.wh.group;
 
 import io.protostuff.Exclude;
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 
@@ -13,6 +14,7 @@ import lombok.Data;
 @AllArgsConstructor
 public class EndpointMetaData {
 
+    public static final int MAX_NODE_ID_BYTES = 120;
     private static final int SEGMENT_NUM = 4;
     private static final int NODE_ID_INDEX = 0;
     private static final int HOST_INDEX = 1;
@@ -28,17 +30,64 @@ public class EndpointMetaData {
     private volatile InetSocketAddress commandAddress;
 
     public EndpointMetaData(String metaData) {
-        String[] segments = metaData.split(",");
+        if (metaData == null) {
+            throw new IllegalArgumentException("node info must not be null");
+        }
+        String[] segments = metaData.split(",", -1);
         if (segments.length != SEGMENT_NUM) {
             throw new IllegalArgumentException("illegal node info [" + metaData + "]");
         }
         nodeId = segments[NODE_ID_INDEX];
+        validateNodeId(nodeId);
         host = segments[HOST_INDEX];
+        validateHost(host);
         try {
             commandPort = Integer.parseInt(segments[COMMAND_PORT_INDEX]);
             connectorPort = Integer.parseInt(segments[CONNECTOR_PORT_INDEX]);
         } catch (NumberFormatException e) {
             throw new IllegalArgumentException("illegal port in node info [" + metaData + "]");
+        }
+        validatePort(commandPort, "commandPort");
+        validatePort(connectorPort, "connectorPort");
+    }
+
+    public static void validateNodeId(String nodeId) {
+        if (nodeId == null || nodeId.isBlank()) {
+            throw new IllegalArgumentException("nodeId must not be blank");
+        }
+        if (nodeId.indexOf(',') >= 0) {
+            throw new IllegalArgumentException("nodeId must not contain comma: [" + nodeId + "]");
+        }
+        for (int index = 0; index < nodeId.length(); index++) {
+            char candidate = nodeId.charAt(index);
+            if (Character.isWhitespace(candidate) || Character.isSpaceChar(candidate)) {
+                throw new IllegalArgumentException("nodeId must not contain whitespace: [" + nodeId + "]");
+            }
+        }
+        if (nodeId.getBytes(StandardCharsets.UTF_8).length > MAX_NODE_ID_BYTES) {
+            throw new IllegalArgumentException(
+                "nodeId must not exceed " + MAX_NODE_ID_BYTES + " UTF-8 bytes: [" + nodeId + "]");
+        }
+    }
+
+    public static void validateHost(String host) {
+        if (host == null || host.isBlank()) {
+            throw new IllegalArgumentException("host must not be blank");
+        }
+        if (host.indexOf(',') >= 0) {
+            throw new IllegalArgumentException("host must not contain comma: [" + host + "]");
+        }
+        for (int index = 0; index < host.length(); index++) {
+            char candidate = host.charAt(index);
+            if (Character.isWhitespace(candidate) || Character.isSpaceChar(candidate)) {
+                throw new IllegalArgumentException("host must not contain whitespace: [" + host + "]");
+            }
+        }
+    }
+
+    public static void validatePort(int port, String name) {
+        if (port < 1 || port > 65535) {
+            throw new IllegalArgumentException(name + " must be between 1 and 65535, got " + port);
         }
     }
 

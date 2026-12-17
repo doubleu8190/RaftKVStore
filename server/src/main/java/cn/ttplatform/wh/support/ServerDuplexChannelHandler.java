@@ -103,11 +103,13 @@ public class ServerDuplexChannelHandler extends AbstractDuplexChannelHandler {
 
     @Override
     public void flush(ChannelHandlerContext ctx) throws Exception {
-        if (channelFlushStrategyMap != null) {
-            LazyFlushStrategy lazyFlushStrategy = channelFlushStrategyMap.get(ctx.channel());
-            if (lazyFlushStrategy != null && lazyFlushStrategy.flush()) {
-                super.flush(ctx);
-            }
+        if (channelFlushStrategyMap == null) {
+            super.flush(ctx);
+            return;
+        }
+        LazyFlushStrategy lazyFlushStrategy = channelFlushStrategyMap.get(ctx.channel());
+        if (lazyFlushStrategy != null && lazyFlushStrategy.flush()) {
+            super.flush(ctx);
         }
     }
 

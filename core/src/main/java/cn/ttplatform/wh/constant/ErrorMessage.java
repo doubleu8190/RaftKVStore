@@ -22,6 +22,7 @@ public class ErrorMessage {
     public static final String READ_FAILED = "not enough content to read";
     public static final String CLUSTER_CHANGE_IN_PROGRESS = "cluster change processing is in progress.";
     public static final String CLUSTER_CHANGE_CANCELLED = "cluster change task had cancelled";
+    public static final String LOG_ENTRY_TRUNCATED = "the log entry of this request was replaced by another leader";
     public static final String NOT_SYNCING_PHASE = "current phase[%s] is not SYNCING.";
     public static final String NOT_STABLE_PHASE = "current phase[%s] is not STABLE.";
     public static final String NOT_NEW_OR_OLD_NEW_PHASE = "current phase[%s] is not NEW or OLD_NEW.";

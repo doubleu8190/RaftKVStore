@@ -15,6 +15,8 @@ import lombok.extern.slf4j.Slf4j;
 public class DistributableCodec extends ByteToMessageCodec<Distributable> {
 
     private static final int FIXED_MESSAGE_HEADER_LENGTH = Integer.BYTES + Integer.BYTES;
+    // 现有配置最大传输分片为 10 MiB，64 MiB 足以容纳快照分片与日志批次，同时限制单帧内存分配。
+    public static final int MAX_FRAME_CONTENT_LENGTH = 64 * 1024 * 1024;
 
     private final DistributableSerializerRegistry serializerRegistry;
     private RequestFailedCommand requestFailedCommand;
@@ -38,6 +40,13 @@ public class DistributableCodec extends ByteToMessageCodec<Distributable> {
         in.markReaderIndex();
         int type = in.readInt();
         int contentLength = in.readInt();
+        if (contentLength < 0 || contentLength > MAX_FRAME_CONTENT_LENGTH) {
+            log.error("illegal frame type[{}] contentLength[{}] from channel[{}], closing connection", type,
+                contentLength, ctx.channel());
+            in.skipBytes(in.readableBytes());
+            ctx.close();
+            return;
+        }
         int newReaderIndex = in.readerIndex() + contentLength;
         if (in.readableBytes() < contentLength) {
             in.resetReaderIndex();
